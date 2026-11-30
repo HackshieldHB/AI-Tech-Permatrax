@@ -3,12 +3,16 @@ import MapboxDraw from '@mapbox/mapbox-gl-draw';
 import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
 import { useEffect, useRef } from 'react';
 import { useDesignStore } from '../../../store/useDesignStore';
+import { useCommandStore } from '../../../store/useCommandStore';
 import * as turf from '@turf/turf';
 import { toast } from 'sonner';
+import { polesAlongLine } from '../utils/polePlacement';
 
-export function useSketchMode(map: maplibregl.Map | null) {
+export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
   const drawRef = useRef<MapboxDraw | null>(null);
   const popupRef = useRef<maplibregl.Popup | null>(null);
+  const poleSpacingRef = useRef(poleSpacing);
+  poleSpacingRef.current = poleSpacing;
   const { sketchMode, sketchTopology, setSketchTopology, sketchOpacity, nodes, sketchTrashTick } = useDesignStore();
 
   const updateMeasurements = (fc: any) => {
@@ -163,7 +167,44 @@ export function useSketchMode(map: maplibregl.Map | null) {
         }
       };
       
-      map.on('draw.create', updateStore);
+      const onDrawCreate = (event: { features?: Array<{ id?: string | number; geometry?: { type?: string; coordinates?: number[][] } }> }) => {
+        updateStore();
+        try {
+          let added = 0;
+          for (const feature of event.features ?? []) {
+            if (feature.geometry?.type !== 'LineString') continue;
+            const line = (feature.geometry.coordinates ?? [])
+              .filter((coord) => Array.isArray(coord) && coord.length >= 2)
+              .map((coord) => [Number(coord[0]), Number(coord[1])] as [number, number]);
+            const existing = Object.values(useDesignStore.getState().nodes)
+              .filter((node) => node.type === 'POLE')
+              .map((node) => node.coordinates as [number, number]);
+            const placed = polesAlongLine(line, poleSpacingRef.current, existing);
+            if (placed.error) {
+              toast.error(`Jalur sketch tersimpan. ${placed.error}`);
+              continue;
+            }
+            for (const point of placed.poles) {
+              useCommandStore.getState().dispatch({
+                type: 'AddNode',
+                refId: crypto.randomUUID(),
+                nodeType: 'POLE',
+                coordinates: point,
+                origin: 'AUTO',
+                properties: { autoPoleFor: String(feature.id ?? 'sketch') },
+              });
+              added += 1;
+            }
+          }
+          if (added > 0) {
+            toast.success(`${added} tiang otomatis setiap ${poleSpacingRef.current} m di sepanjang jalur sketch`);
+          }
+        } catch {
+          toast.error('Jalur sketch tersimpan, tetapi tiang otomatis gagal dibuat');
+        }
+      };
+
+      map.on('draw.create', onDrawCreate);
       map.on('draw.delete', updateStore);
       map.on('draw.update', updateStore);
 
@@ -171,7 +212,7 @@ export function useSketchMode(map: maplibregl.Map | null) {
       // called map.off with a fresh arrow fn (no-op), leaving stale listeners
       // whose closures re-added deleted features to the store.
       return () => {
-        map.off('draw.create', updateStore);
+        map.off('draw.create', onDrawCreate);
         map.off('draw.delete', updateStore);
         map.off('draw.update', updateStore);
       };
@@ -182,7 +223,13 @@ export function useSketchMode(map: maplibregl.Map | null) {
         // control, so deletions done via trash are never resurrected when
         // sketch mode is re-entered.
         try {
-          setSketchTopology(drawRef.current.getAll());
+          const current = drawRef.current.getAll();
+          const storedCount = useDesignStore.getState().sketchTopology?.features?.length ?? 0;
+          const currentCount = current?.features?.length ?? 0;
+          // An empty draw snapshot must not erase a sketch that is still in the store.
+          if (currentCount > 0 || storedCount === 0) {
+            setSketchTopology(current);
+          }
         } catch {
           /* control already detached */
         }

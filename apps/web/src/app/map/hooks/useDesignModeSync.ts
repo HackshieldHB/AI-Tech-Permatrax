@@ -1,30 +1,25 @@
 import { useEffect } from 'react';
 import type { MutableRefObject } from 'react';
 import maplibregl from 'maplibre-gl';
-import { useDesignStore } from '../../../store/useDesignStore';
-import { edgesToFeatureCollections } from '../utils/geojsonMapper';
+import {
+  EDIT_MODE_PRESERVED_SOURCES,
+  readGeoJsonSourceData,
+  shouldRestoreSource,
+} from '../utils/editModeGeometry';
 
-function setEdgeSources(map: maplibregl.Map): void {
-  const { edges } = useDesignStore.getState();
-  const { feederFeatures, distributionFeatures } = edgesToFeatureCollections(edges);
+type SourceSnapshot = {
+  source: maplibregl.GeoJSONSource;
+  data: unknown;
+};
 
-  const feederSource = map.getSource('topo-feeder') as maplibregl.GeoJSONSource | undefined;
-  if (feederSource) {
-    feederSource.setData({
-      type: 'FeatureCollection',
-      features: feederFeatures,
-    });
-  }
-
-  const distSource = map.getSource('topo-distribution') as maplibregl.GeoJSONSource | undefined;
-  if (distSource) {
-    distSource.setData({
-      type: 'FeatureCollection',
-      features: distributionFeatures,
-    });
-  }
-}
-
+/**
+ * Edit Mode previously copied design-store edges onto the AI feeder and
+ * distribution sources. Those sources stayed replaced after Edit Mode was
+ * turned off, so the original cables did not come back. Manual cables are
+ * drawn on draft-edges-layer and are not written here.
+ * On exit, the original source data is written back only if that same source
+ * is still on the map. A new calculation removes and recreates the source.
+ */
 export function useDesignModeSync(params: {
   mapRef: MutableRefObject<maplibregl.Map | null>;
   editMode: boolean;
@@ -36,16 +31,25 @@ export function useDesignModeSync(params: {
     const map = mapRef.current;
     if (!map) return;
 
-    setEdgeSources(map);
-    const unsubscribe = useDesignStore.subscribe((state, prev) => {
-      if (state.edges !== prev.edges) {
-        const activeMap = mapRef.current;
-        if (activeMap) setEdgeSources(activeMap);
-      }
-    });
+    const snapshot = new Map<string, SourceSnapshot>();
+    for (const id of EDIT_MODE_PRESERVED_SOURCES) {
+      const source = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
+      const data = readGeoJsonSourceData(source);
+      if (!source || data == null) continue;
+      snapshot.set(id, { source, data: JSON.parse(JSON.stringify(data)) as unknown });
+    }
 
     return () => {
-      unsubscribe();
+      const activeMap = mapRef.current;
+      if (!activeMap) return;
+      snapshot.forEach((saved, id) => {
+        // Feeder, distribution, and OLT are edited in place. Restoring the
+        // entry snapshot would discard that geometry when Edit Mode turns off.
+        if (id === 'topo-feeder' || id === 'topo-distribution' || id === 'topo-backbone') return;
+        const current = activeMap.getSource(id) as maplibregl.GeoJSONSource | undefined;
+        if (!shouldRestoreSource(saved.source, current) || !current) return;
+        current.setData(saved.data as Parameters<maplibregl.GeoJSONSource['setData']>[0]);
+      });
     };
   }, [editMode, mapRef]);
 }

@@ -15,6 +15,7 @@ import { useDesign } from './hooks/useDesign';
 import { useTopologyRender } from './hooks/useTopologyRender';
 import { useDesignModeMarkers } from './hooks/useDesignModeMarkers';
 import { useDesignModeSync } from './hooks/useDesignModeSync';
+import { useFtthGeometryEdit } from './hooks/useFtthGeometryEdit';
 import { useSketchMode } from './hooks/useSketchMode';
 import { runCommandSoakTest } from './test/commandSoakTest';
 import { runCommandStoreCheck } from './test/commandStoreCheck';
@@ -97,6 +98,7 @@ function GisMapPage() {
   }, [layers]);
 
   const designNodes = useDesignStore((s) => s.nodes);
+  const sketchFeatureCount = useDesignStore((s) => s.sketchTopology?.features?.length ?? 0);
 
   // JLM Issue 5 + Extra D: KMZ existing + Gambar Manual / design nodes
   const existingNetwork = useMemo(
@@ -113,6 +115,7 @@ function GisMapPage() {
     topologyRendered,
     topoExportData,
     lastRenderedGeometry,
+    patchRenderedGeometry,
     clearTopology,
     renderTopology,
     renderStoredDesign,
@@ -147,12 +150,17 @@ function GisMapPage() {
     poleSpacing,
     setPoleSpacing,
     calcResult,
+    calcStale,
+    setCalcStale,
+    recalculateEditedGeometry,
     setCalcResult,
     calculating,
     nearestBackbone,
     setNearestBackbone,
     runCalculation,
+    runSketchCalculation,
     handleStartCalc,
+    startCalculation,
     clearCalcGraphics,
     abortCalculation,
     remapBackbone,
@@ -219,35 +227,18 @@ function GisMapPage() {
     mapRef,
     editMode,
     forceShowMarkers: !editMode && Object.keys(designNodes).length > 0,
+    poleSpacing,
   });
   useDesignModeSync({ mapRef, editMode });
-  useSketchMode(mapRef.current);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!editMode) return;
-      const target = event.target as HTMLElement | null;
-      if (target) {
-        const tagName = target.tagName;
-        if (tagName === 'INPUT' || tagName === 'TEXTAREA' || target.isContentEditable) {
-          return;
-        }
-      }
-      const key = event.key.toLowerCase();
-      const mod = event.ctrlKey || event.metaKey;
-      if (!mod) return;
-      if (key === 'z' && !event.shiftKey) {
-        event.preventDefault();
-        useCommandStore.getState().undo();
-      } else if (key === 'y' || (key === 'z' && event.shiftKey)) {
-        event.preventDefault();
-        useCommandStore.getState().redo();
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editMode]);
+  useSketchMode(mapRef.current, poleSpacing);
+  useFtthGeometryEdit({
+    mapRef,
+    editMode,
+    topologyRendered,
+    patchRenderedGeometry,
+    setCalcStale,
+    setBackbonePoint,
+  });
 
   if (typeof window !== 'undefined') (window as typeof window & { __commandSoakTest__?: () => unknown }).__commandSoakTest__ = runCommandSoakTest;
   if (typeof window !== 'undefined') (window as typeof window & { __commandStoreCheck__?: () => Promise<unknown> }).__commandStoreCheck__ = runCommandStoreCheck;
@@ -309,6 +300,7 @@ function GisMapPage() {
       <MapOverlays
         topologyRendered={topologyRendered}
         calcResult={calcResult}
+        calculatedHomepass={topoExportData?.coverageReport?.totalHomepass ?? null}
         loading={loading}
         calcMode={calcMode}
         editMode={editMode}
@@ -395,6 +387,11 @@ function GisMapPage() {
             clearTopology,
             renderTopology,
             handleStartCalc,
+            pickBackbone: startCalculation,
+            runSketchCalculation,
+            hasManualDesign: Object.keys(designNodes).length > 0 || sketchFeatureCount > 0,
+            calcStale,
+            recalculateEditedGeometry,
             abortCalculation,
             remapBackbone,
             remapTarget,

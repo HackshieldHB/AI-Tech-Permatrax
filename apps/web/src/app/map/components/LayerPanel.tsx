@@ -1,6 +1,6 @@
 'use client';
 
-import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import { useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type maplibregl from 'maplibre-gl';
 import type { Geometry } from 'geojson';
 
@@ -41,6 +41,7 @@ export function LayerPanel(props: LayerPanelProps) {
     handleColorChange,
     mapRef,
   } = props;
+  const [expandedNames, setExpandedNames] = useState<Record<string, boolean>>({});
 
   // GIS Issue 7: fit map view to the extent of one KMZ layer
   const zoomToLayer = (layer: GisLayer) => {
@@ -133,19 +134,20 @@ export function LayerPanel(props: LayerPanelProps) {
                   </div>
                 ) : (
                   layers.map((layer) => (
-                    <div
-                      key={layer.id}
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 8,
-                        background: '#F9FAFB',
-                        marginBottom: 6,
-                        border: '1px solid #E5E7EB',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                      }}
-                    >
+                      <div
+                        key={layer.id}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          background: '#F9FAFB',
+                          marginBottom: 6,
+                          border: '1px solid #E5E7EB',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                       <div style={{ position: 'relative', flexShrink: 0 }}>
                         <input
                           type="color"
@@ -167,18 +169,33 @@ export function LayerPanel(props: LayerPanelProps) {
                       </div>
 
                       <span
+                        title={layer.name?.trim() || 'Layer tanpa nama'}
+                        onClick={() =>
+                          setExpandedNames((prev) => ({ ...prev, [layer.id]: !prev[layer.id] }))
+                        }
                         style={{
                           flex: 1,
+                          minWidth: 0,
                           fontSize: 12,
                           color: '#111',
                           fontWeight: 500,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          overflow: expandedNames[layer.id] ? 'visible' : 'hidden',
+                          textOverflow: expandedNames[layer.id] ? 'clip' : 'ellipsis',
+                          whiteSpace: expandedNames[layer.id] ? 'normal' : 'nowrap',
+                          wordBreak: 'break-all',
+                          cursor: 'pointer',
                         }}
                       >
-                        {layer.name}
+                        {(() => {
+                          const rawName = layer.name?.trim() || 'Layer tanpa nama';
+                          const duplicate =
+                            layers.filter((item) => (item.name?.trim() || 'Layer tanpa nama') === rawName)
+                              .length > 1;
+                          return duplicate ? `${rawName} · ${layer.id.slice(0, 6)}` : rawName;
+                        })()}
                       </span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
 
                       <span
                         style={{
@@ -351,6 +368,7 @@ export function LayerPanel(props: LayerPanelProps) {
                       >
                         ×
                       </button>
+                      </div>
                     </div>
                   ))
                 )}

@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 
 import { apiGet, apiPost } from '../../../lib/api';
 import { useDesignStore } from '../../../store/useDesignStore';
+import { appendManualDesignFeatures } from '../utils/designPersist';
 import type { FtthCalcApiResponse } from './types';
 
 export type DesignSummary = {
@@ -36,6 +37,7 @@ export type BuildDesignGeometryInput = {
   odpPositions: [number, number][];
   feederCoords: [number, number][];
   distRoutes: [number, number][][];
+  existingOdpCount?: number;
 };
 
 export type SaveArgs = {
@@ -116,7 +118,9 @@ export function useDesign(args: {
       setSaveLoading(true);
       setSaveError(null);
       try {
-        const geometry = buildDesignGeometry(saveArgs.geometrySources);
+        const generated = buildDesignGeometry(saveArgs.geometrySources);
+        const store = useDesignStore.getState();
+        const geometry = appendManualDesignFeatures(generated, store.nodes, store.edges);
         const created = await apiPost<DesignDetail>('/design', {
           projectId: saveArgs.projectId.trim(),
           calcInputs: saveArgs.calcInputs,

@@ -13,10 +13,49 @@ import {
   isPointInPolygonRing,
   snapToNearest,
 } from '../utils/existingInfra';
+import { collectManualRoutes, planSketchCalculation } from '../utils/sketchCalc';
+import { measureCableGeometry, reconcileEngineering } from '../utils/ftthGeometry';
+import { readGeoJsonSourceData } from '../utils/editModeGeometry';
+import type { ManualRoutes } from '../utils/sketchCalc';
+
+function sketchLinesFromStore(): [number, number][][] {
+  const features = useDesignStore.getState().sketchTopology?.features ?? [];
+  const lines: [number, number][][] = [];
+  for (const feature of features) {
+    const geometry = feature?.geometry;
+    if (geometry?.type !== 'LineString') continue;
+    const coords = (geometry.coordinates ?? [])
+      .filter((coord: unknown) => Array.isArray(coord) && (coord as unknown[]).length >= 2)
+      .map((coord: number[]) => [Number(coord[0]), Number(coord[1])] as [number, number]);
+    if (coords.length >= 2) lines.push(coords);
+  }
+  return lines;
+}
+
+function manualRoutesFromDesign(): ManualRoutes {
+  const state = useDesignStore.getState();
+  return collectManualRoutes({
+    nodes: Object.values(state.nodes).map((node) => ({
+      type: node.type,
+      coordinates: node.coordinates,
+    })),
+    edges: Object.values(state.edges).map((edge) => ({
+      type: edge.type,
+      coordinates: edge.coordinates,
+    })),
+    sketchLines: sketchLinesFromStore(),
+  });
+}
+
+/** Modes to restore if the user cancels backbone/target picking. */
+let suspendedUi: { edit: boolean; sketch: boolean } | null = null;
 
 /** Exit edit/sketch so calc map-clicks are not swallowed (JLM Issue 1/2). */
 function prepareMapForCalcPick() {
   const store = useDesignStore.getState();
+  if (!suspendedUi) {
+    suspendedUi = { edit: store.editMode, sketch: store.sketchMode };
+  }
   if (store.sketchMode) {
     store.setSketchMode(false);
     toast.info('Mode sketch dinonaktifkan sementara agar titik bisa ditandai');
@@ -26,6 +65,15 @@ function prepareMapForCalcPick() {
     store.setActiveTool(null);
     toast.info('Mode edit dinonaktifkan sementara agar titik bisa ditandai');
   }
+}
+
+function restoreSuspendedUi() {
+  const snap = suspendedUi;
+  suspendedUi = null;
+  if (!snap) return;
+  const store = useDesignStore.getState();
+  if (snap.sketch) store.setSketchMode(true);
+  if (snap.edit) store.setEditMode(true);
 }
 
 function collectSnapCandidates(prefer: 'backbone' | 'target'): [number, number][] {
@@ -96,7 +144,8 @@ export function useCalculation(args: {
     backbone: [number, number],
     target: [number, number],
     drawnPolygon?: [number, number][] | null,
-  ) => Promise<void>;
+    manualRoutes?: ManualRoutes | null,
+  ) => Promise<{ homepassPoints: Array<{ coords: [number, number]; odpIdx: number }> } | void>;
   /** Lifted so useTopologyRender can subscribe before calculation runs (explicit wiring, no globals). */
   inputMode: 'radius' | 'polygon';
   setInputMode: Dispatch<SetStateAction<'radius' | 'polygon'>>;
@@ -138,6 +187,7 @@ export function useCalculation(args: {
   // JLM Issue B: pole spacing (meters) selected before calculation
   const [poleSpacing, setPoleSpacing] = useState(50);
   const [calcResult, setCalcResult] = useState<FtthCalcApiResponse | null>(null);
+  const [calcStale, setCalcStale] = useState(false);
   const [calculating, setCalculating] = useState(false);
   const [nearestBackbone, setNearestBackbone] = useState<OsmElement | null>(null);
 
@@ -210,6 +260,7 @@ export function useCalculation(args: {
     if ((store.sketchTopology?.features?.length ?? 0) > 0) {
       store.setSketchMode(true);
     }
+    restoreSuspendedUi();
     toast.info('Kalkulasi dibatalkan — desain manual tetap tersimpan');
   }, [clearCalcGraphics]);
 
@@ -516,6 +567,7 @@ export function useCalculation(args: {
       return; // FIX
     } // FIX
     setCalculating(true); // FIX
+    suspendedUi = null;
     try {
       const tags = nearestBackbone?.tags; // FIX
       const result = await apiPost<FtthCalcApiResponse>('/map/calculate', {
@@ -546,13 +598,27 @@ export function useCalculation(args: {
       }, mergedResult);
       toast.success('✅ Kalkulasi selesai!'); // FIX
       if (backbonePoint && targetPoint) {
-        await renderTopology(
+        const rendered = await renderTopology(
           mergedResult, // FIX
           backbonePoint, // FIX
           targetPoint, // FIX
           inputMode === 'polygon' && polygonPoints.length >= 3 ? polygonPoints : null, // FIX
+          manualRoutesFromDesign(),
         ); // FIX
+        if (rendered) {
+          const withHomepass = { ...mergedResult, homepassPoints: rendered.homepassPoints };
+          setCalcResult(withHomepass);
+          useDesignStore.getState().setCalcData({
+            areaType,
+            areaRadiusMeters: areaRadius,
+            polygonAreaSqM: inputMode === 'polygon' ? polygonAreaSqM ?? undefined : undefined,
+            backbonePoint,
+            targetPoint,
+            polygonCentroid: inputMode === 'polygon' && polygonCentroid ? polygonCentroid : undefined,
+          }, withHomepass);
+        }
       } // FIX
+      setCalcStale(false);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error'; // FIX
       toast.error(`Kalkulasi gagal: ${msg}`); // FIX
@@ -574,6 +640,159 @@ export function useCalculation(args: {
     renderTopology, // FIX
   ]);
 
+  useEffect(() => {
+    if (!calcResult) {
+      setCalcStale(false);
+      return;
+    }
+    let stamp = {
+      nodes: useDesignStore.getState().nodes,
+      edges: useDesignStore.getState().edges,
+    };
+    return useDesignStore.subscribe((state) => {
+      if (state.nodes === stamp.nodes && state.edges === stamp.edges) return;
+      stamp = { nodes: state.nodes, edges: state.edges };
+      setCalcStale(true);
+    });
+  }, [calcResult]);
+
+  const runSketchCalculation = useCallback(async () => {
+    const state = useDesignStore.getState();
+    const planned = planSketchCalculation({
+      nodes: Object.values(state.nodes).map((node) => ({
+        type: node.type,
+        coordinates: node.coordinates,
+      })),
+      edges: Object.values(state.edges).map((edge) => ({
+        type: edge.type,
+        coordinates: edge.coordinates,
+      })),
+      sketchLines: sketchLinesFromStore(),
+      areaRadiusM: areaRadius,
+    });
+    if (planned.ok === false) {
+      toast.error(planned.error);
+      return;
+    }
+    const { plan } = planned;
+    const usePolygon =
+      inputMode === 'polygon' && polygonPoints.length >= 3 && (polygonAreaSqM ?? 0) > 0;
+    const radiusM = usePolygon ? areaRadius : plan.radiusM;
+    setBackbonePoint(plan.backbone);
+    setTargetPoint(plan.target);
+    setCalculating(true);
+    suspendedUi = null;
+    try {
+      const result = await apiPost<FtthCalcApiResponse>('/map/calculate', {
+        targetLat: plan.target[1],
+        targetLon: plan.target[0],
+        backboneLat: plan.backbone[1],
+        backboneLon: plan.backbone[0],
+        areaType,
+        areaRadiusMeters: radiusM,
+        odpPortCapacity,
+        poleSpacingMeters: poleSpacing,
+        backboneOwner: 'Desain manual',
+        polygonAreaSqM: usePolygon ? polygonAreaSqM ?? undefined : undefined,
+        polygonCentroidLat: usePolygon && polygonCentroid ? polygonCentroid[1] : undefined,
+        polygonCentroidLon: usePolygon && polygonCentroid ? polygonCentroid[0] : undefined,
+      });
+      const mergedResult = mergeCalculationWithHomepasses(
+        useDesignStore.getState().baseTopology,
+        result,
+      );
+      if (plan.oltCount > 1) {
+        toast.info('Beberapa OLT ada. Kalkulasi memakai OLT pertama. OLT lain tidak dipindahkan.');
+      }
+      if (plan.capped) {
+        toast.warning(
+          'Area desain lebih luas dari batas pencarian bangunan 2 km. Homepass di luar batas itu tidak diambil.',
+        );
+      }
+      const rendered = await renderTopology(
+        mergedResult,
+        plan.backbone,
+        plan.target,
+        usePolygon ? polygonPoints : null,
+        plan.routes,
+      );
+      const withHomepass = rendered
+        ? { ...mergedResult, homepassPoints: rendered.homepassPoints }
+        : mergedResult;
+      setCalcResult(withHomepass);
+      useDesignStore.getState().setCalcData(
+        {
+          areaType,
+          areaRadiusMeters: radiusM,
+          polygonAreaSqM: usePolygon ? polygonAreaSqM ?? undefined : undefined,
+          backbonePoint: plan.backbone,
+          targetPoint: plan.target,
+          polygonCentroid: usePolygon && polygonCentroid ? polygonCentroid : undefined,
+        },
+        withHomepass,
+      );
+      setCalcMode('result');
+      setCalcStale(false);
+      if (useDesignStore.getState().editMode) useDesignStore.getState().setEditMode(false);
+      toast.success('Kalkulasi Sketch memakai objek manual yang sudah ada.');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error';
+      toast.error(`Kalkulasi Sketch gagal: ${msg}. Desain manual tetap ada.`);
+    } finally {
+      setCalculating(false);
+    }
+  }, [
+    areaRadius,
+    areaType,
+    inputMode,
+    odpPortCapacity,
+    poleSpacing,
+    polygonAreaSqM,
+    polygonCentroid,
+    polygonPoints,
+    renderTopology,
+    setCalcMode,
+  ]);
+
+  const recalculateEditedGeometry = useCallback(async () => {
+    if (!calcResult) {
+      toast.error('Belum ada hasil perhitungan.');
+      return;
+    }
+    const map = mapRef.current;
+    const feederData = map ? readGeoJsonSourceData(map.getSource('topo-feeder')) : null;
+    const distData = map ? readGeoJsonSourceData(map.getSource('topo-distribution')) : null;
+    const feederGeom = feederData as { geometry?: { type?: string; coordinates?: number[][] } } | null;
+    const feeder = feederGeom?.geometry?.type === 'LineString' && Array.isArray(feederGeom.geometry.coordinates)
+      ? feederGeom.geometry.coordinates.filter((point) => point.length >= 2).map((point) => [point[0], point[1]] as [number, number])
+      : null;
+    const distGeom = distData as { features?: Array<{ geometry?: { type?: string; coordinates?: number[][] } }> } | null;
+    const distribution = (distGeom?.features ?? []).flatMap((feature) => {
+      if (feature.geometry?.type !== 'LineString' || !Array.isArray(feature.geometry.coordinates)) return [];
+      const line = feature.geometry.coordinates.filter((point) => point.length >= 2).map((point) => [point[0], point[1]] as [number, number]);
+      return line.length >= 2 ? [line] : [];
+    });
+    const edges = Object.values(useDesignStore.getState().edges);
+    const measured = measureCableGeometry({
+      feeder,
+      distribution,
+      designFeeders: edges.filter((edge) => edge.type === 'FEEDER').map((edge) => edge.coordinates),
+      designDistribution: edges.filter((edge) => edge.type === 'DISTRIBUTION').map((edge) => edge.coordinates),
+    });
+    setCalculating(true);
+    try {
+      const reconciled = reconcileEngineering(calcResult, measured);
+      if (reconciled.ok === false) throw new Error(reconciled.error);
+      setCalcResult(reconciled.result);
+      setCalcStale(false);
+      toast.success('Perhitungan mengikuti geometri terakhir. Desain tidak dibuat ulang.');
+    } catch (err: unknown) {
+      toast.error(`${err instanceof Error ? err.message : 'Hitung ulang gagal.'} Desain dan angka sebelumnya tidak diubah.`);
+    } finally {
+      setCalculating(false);
+    }
+  }, [calcResult, mapRef]);
+
   return {
     polygonMarkersRef,
     calcMode,
@@ -591,11 +810,15 @@ export function useCalculation(args: {
     poleSpacing,
     setPoleSpacing,
     calcResult,
+    calcStale,
+    setCalcStale,
+    recalculateEditedGeometry,
     setCalcResult,
     calculating,
     nearestBackbone,
     setNearestBackbone,
     runCalculation,
+    runSketchCalculation,
     handleStartCalc,
     startCalculation,
     clearCalcGraphics,
