@@ -318,6 +318,8 @@ model User {
   notifications         Notification[]         @relation("UserNotifications") // FIX: in-app notification inbox
   gisLayers             GisLayer[]             @relation("GisUploader") // FIX: KMZ / GIS layer uploads
   gisTowers             GisTower[]             @relation("GisTowerCreator")
+  gisFiberLinks         GisFiberLink[]         @relation("GisFiberLinkCreator")
+  ftttPlanningDrafts    FtttPlanningDraft[]    @relation("FtttPlanningDraftOwner")
 
   // Finance dashboard — budget projects (separate from legacy Project model)
   financeProjectsCreated     FinanceProject[] @relation("FinanceProjectCreatedBy")
@@ -426,12 +428,31 @@ model GisLayer {
   @@index([uploadedBy])
 }
 
-// GIS FTTT — tower objects used as start, destination, and existing-network reference.
-// Status is stored on the tower and drives map color (existing / on progress / planning).
+// GIS FTTT — tower identity. Work status belongs on GisFiberLink, not on the tower.
+// `status` remains for rows created before that split and is not the fiber work state.
 enum GisTowerStatus {
   EXISTING
   ON_PROGRESS
   PLANNING
+}
+
+enum GisTowerType {
+  SST
+  MONOPOLE
+  MCV
+}
+
+enum GisFiberWorkStatus {
+  EXISTING
+  ON_PROGRESS
+  PLANNING
+}
+
+enum GisFiberGeometrySource {
+  MANUAL
+  KMZ
+  ENGINE
+  USER_EDIT
 }
 
 model GisTower {
@@ -441,14 +462,51 @@ model GisTower {
   latitude    Float
   longitude   Float
   status      GisTowerStatus
+  towerType   GisTowerType?
   notes       String?
   createdById String
   createdBy   User           @relation("GisTowerCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  linksFrom   GisFiberLink[] @relation("FiberLinkStart")
+  linksTo     GisFiberLink[] @relation("FiberLinkEnd")
   createdAt   DateTime       @default(now())
   updatedAt   DateTime       @updatedAt
 
   @@index([status])
   @@index([createdById])
+}
+
+model GisFiberLink {
+  id               String                  @id @default(cuid())
+  startTowerId     String
+  endTowerId       String
+  startTower       GisTower                @relation("FiberLinkStart", fields: [startTowerId], references: [id], onDelete: Restrict)
+  endTower         GisTower                @relation("FiberLinkEnd", fields: [endTowerId], references: [id], onDelete: Restrict)
+  coordinates      Json
+  workStatus       GisFiberWorkStatus
+  geometrySource   GisFiberGeometrySource
+  notes            String?
+  createdById      String
+  createdBy        User                    @relation("GisFiberLinkCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+
+  @@index([startTowerId])
+  @@index([endTowerId])
+  @@index([workStatus])
+  @@index([createdById])
+}
+
+model FtttPlanningDraft {
+  id          String   @id @default(cuid())
+  name        String
+  payload     Json
+  createdById String
+  createdBy   User     @relation("FtttPlanningDraftOwner", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([createdById])
+  @@index([updatedAt])
 }
 
 model DeploymentCluster {

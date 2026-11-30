@@ -1,0 +1,53 @@
+/** AI topology sources that Edit Mode may hide, but must not rewrite. */
+export const EDIT_MODE_PRESERVED_SOURCES = [
+  'topo-feeder',
+  'topo-distribution',
+  'topo-drop',
+  'topo-homepass',
+  'topo-closure',
+  'topo-odc',
+  'topo-odp',
+  'topo-backbone',
+  'topo-tiang',
+] as const;
+
+export type SourceSnapshot = Record<string, unknown>;
+
+export function captureSourceData(read: (id: string) => unknown | null): SourceSnapshot {
+  const snapshot: SourceSnapshot = {};
+  for (const id of EDIT_MODE_PRESERVED_SOURCES) {
+    const data = read(id);
+    if (data == null || typeof data === 'string') continue;
+    snapshot[id] = JSON.parse(JSON.stringify(data)) as unknown;
+  }
+  return snapshot;
+}
+
+export function restoreSourceData(
+  snapshot: SourceSnapshot,
+  write: (id: string, data: unknown) => void,
+): void {
+  for (const [id, data] of Object.entries(snapshot)) {
+    write(id, JSON.parse(JSON.stringify(data)) as unknown);
+  }
+}
+
+/** Restore only when the same source object is still on the map. A new calculation replaces the source. */
+export function shouldRestoreSource(snapshotSource: object, currentSource: object | null | undefined): boolean {
+  return currentSource != null && currentSource === snapshotSource;
+}
+
+/** MapLibre GeoJSONSource may expose data via serialize() or the internal _data field. */
+export function readGeoJsonSourceData(source: {
+  type?: string;
+  serialize?: () => { data?: unknown };
+  _data?: unknown;
+} | null | undefined): unknown | null {
+  if (!source || source.type !== 'geojson') return null;
+  const serialized = source.serialize?.();
+  const data = serialized && typeof serialized === 'object' && 'data' in serialized
+    ? serialized.data
+    : source._data;
+  if (data == null || typeof data === 'string') return source._data ?? null;
+  return data;
+}

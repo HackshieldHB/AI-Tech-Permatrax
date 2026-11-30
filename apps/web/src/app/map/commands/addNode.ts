@@ -10,9 +10,9 @@ export function applyAddNode(state: CommandStateSlice, cmd: AddNodeCommand): Com
       [cmd.refId]: {
         refId: cmd.refId,
         type: cmd.nodeType,
-        origin: 'MANUAL',
+        origin: cmd.origin ?? 'MANUAL',
         coordinates: [cmd.coordinates[0], cmd.coordinates[1]],
-        properties: {},
+        properties: cmd.properties ?? {},
       },
     },
   };

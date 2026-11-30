@@ -1,5 +1,6 @@
 import {
   classifyRoadKind,
+  connectRouteToTowers,
   estimateFtttRoute,
   haversineMeters,
   pointInPolygon,
@@ -190,6 +191,69 @@ describe('FTTT planning rules', () => {
     expect(classifyRoadKind([{ name: 'Jalan Tol Dalam Kota', ref: '2', distance: 400 }], 'driving')).toBe('MAIN_ROAD');
     expect(classifyRoadKind([{ name: 'Gang Mawar', distance: 400 }], 'driving')).toBe('LOCAL_ROAD');
     expect(classifyRoadKind([{ name: 'Jalan Tol', distance: 400 }], 'foot')).toBe('LOCAL_ROAD');
+  });
+
+  it('joins a road route to both tower coordinates and counts that segment', () => {
+    const start: LngLat = [106.8, -6.2];
+    const end = lineEast(106.8, -6.2, 1000, 1)[1];
+    const road = lineEast(106.8, -6.2, 1000, 8);
+    road[0] = lineEast(start[0], start[1], 40, 1)[1];
+    road[road.length - 1] = lineEast(end[0], end[1], -35, 1)[1];
+    const linked = connectRouteToTowers(road, start, end);
+    expect(linked.connected).toBe(true);
+    expect(linked.accessAdded).toBe(true);
+    expect(linked.coordinates[0]).toEqual(start);
+    expect(linked.coordinates[linked.coordinates.length - 1]).toEqual(end);
+    const roadOnly = estimateFtttRoute(road, rates, 'MAIN_ROAD', false);
+    const estimate = estimateFtttRoute(linked.coordinates, rates, 'MAIN_ROAD', false);
+    expect(estimate.distanceM).toBeGreaterThan(roadOnly.distanceM);
+  });
+
+  it('moves an endpoint that is already within 8 m onto the tower coordinate', () => {
+    const start: LngLat = [106.8, -6.2];
+    const end = lineEast(106.8, -6.2, 500, 1)[1];
+    const road = lineEast(106.8, -6.2, 500, 4);
+    road[0] = lineEast(start[0], start[1], 5, 1)[1];
+    road[road.length - 1] = lineEast(end[0], end[1], -4, 1)[1];
+    const linked = connectRouteToTowers(road, start, end);
+    expect(linked.connected).toBe(true);
+    expect(linked.accessAdded).toBe(false);
+    expect(linked.coordinates[0]).toEqual(start);
+    expect(linked.coordinates[linked.coordinates.length - 1]).toEqual(end);
+  });
+
+  it('orients a reversed road route before connecting the towers', () => {
+    const start: LngLat = [106.8, -6.2];
+    const end = lineEast(106.8, -6.2, 600, 1)[1];
+    const road = lineEast(106.8, -6.2, 600, 5).reverse();
+    const linked = connectRouteToTowers(road, start, end);
+    expect(linked.connected).toBe(true);
+    expect(linked.coordinates[0]).toEqual(start);
+    expect(linked.coordinates[linked.coordinates.length - 1]).toEqual(end);
+  });
+
+  it('does not accept a tower-to-road segment that crosses mapped water', () => {
+    const start: LngLat = [106.8, -6.2];
+    const roadStart = lineEast(106.8, -6.2, 80, 1)[1];
+    const end = lineEast(106.8, -6.2, 400, 1)[1];
+    const road = [roadStart, end];
+    const water: [LngLat, LngLat] = [
+      [start[0] + (roadStart[0] - start[0]) * 0.5, start[1] - 0.001],
+      [start[0] + (roadStart[0] - start[0]) * 0.5, start[1] + 0.001],
+    ];
+    const linked = connectRouteToTowers(road, start, end, [water]);
+    expect(linked.connected).toBe(false);
+    expect(linked.reason).toMatch(/badan air/i);
+    expect(linked.coordinates[0]).not.toEqual(start);
+  });
+
+  it('rejects a gap that would need a long straight line', () => {
+    const start: LngLat = [106.8, -6.2];
+    const end = lineEast(106.8, -6.2, 2000, 1)[1];
+    const road = lineEast(106.8, -6.2, 800, 4).map((point) => [point[0], point[1] + 0.01] as LngLat);
+    const linked = connectRouteToTowers(road, start, end);
+    expect(linked.connected).toBe(false);
+    expect(linked.reason).toMatch(/tidak dipakai sebagai jalur/i);
   });
 
   it('rejects incomplete planning rates', () => {

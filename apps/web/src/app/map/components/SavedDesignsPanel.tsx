@@ -123,6 +123,7 @@ export function SavedDesignsPanel(props: SavedDesignsPanelProps) {
         odpPositions: lastRenderedGeometry.odpPositions,
         feederCoords: lastRenderedGeometry.feederCoords,
         distRoutes: lastRenderedGeometry.distRoutes,
+        existingOdpCount: lastRenderedGeometry.existingOdpCount,
       },
     };
   };

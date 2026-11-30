@@ -117,6 +117,7 @@ export async function fetchWaterwaySegments(
   south: number,
   east: number,
   north: number,
+  options?: { timeoutMs?: number },
 ): Promise<{ segments: WaterSegment[]; available: boolean }> {
   const query = `
     [out:json][timeout:12];
@@ -139,7 +140,7 @@ export async function fetchWaterwaySegments(
           'User-Agent': 'PermaTrax-GIS/1.0',
         },
         body: `data=${encodeURIComponent(query)}`,
-        signal: AbortSignal.timeout(14000),
+        signal: AbortSignal.timeout(options?.timeoutMs ?? 14000),
       });
       if (!res.ok) continue;
       return { segments: parseOverpassWaterways(await res.json()), available: true };

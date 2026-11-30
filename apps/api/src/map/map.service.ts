@@ -5,6 +5,7 @@ import Redis from 'ioredis'; // FIX: Redis cache (ioredis — project standard)
 import { PrismaService } from '../prisma/prisma.service';
 import { REDIS_CLIENT } from '../redis/redis.provider'; // FIX: global Redis client
 import { assertMvtTileCoordinates } from './map-tile-params';
+import { interiorBuildingPoint, type LngLat } from './buildingPoint';
 
 /** minLon, minLat, maxLon, maxLat from query string */
 function parseMapBbox(bbox: string): { minLon: number; minLat: number; maxLon: number; maxLat: number } {
@@ -705,15 +706,29 @@ export class MapService {
     lon: number,
     radiusM: number,
   ): Promise<{
-    buildings: Array<{ lng: number; lat: number; osmId: number; type: string }>;
+    buildings: Array<{
+      lng: number;
+      lat: number;
+      osmId: number;
+      type: string;
+      bounds?: { minLng: number; minLat: number; maxLng: number; maxLat: number };
+      placement?: 'footprint' | 'node';
+    }>;
     total: number;
     source: string;
   }> {
     // FIX: cache key
     const r = Math.min(radiusM, 2000); // FIX: cap at 2km
-    const cacheKey = `map:buildings:v2:${lat.toFixed(4)},${lon.toFixed(4)},${r}`; // FIX
+    const cacheKey = `map:buildings:v5:${lat.toFixed(4)},${lon.toFixed(4)},${r}`; // FIX
     const cached = await this.redisJsonGet<{
-      buildings: Array<{ lng: number; lat: number; osmId: number; type: string }>;
+      buildings: Array<{
+        lng: number;
+        lat: number;
+        osmId: number;
+        type: string;
+        bounds?: { minLng: number; minLat: number; maxLng: number; maxLat: number };
+        placement?: 'footprint' | 'node';
+      }>;
       total: number;
       source: string;
     }>(cacheKey); // FIX
@@ -722,7 +737,8 @@ export class MapService {
       return cached; // FIX
     }
 
-    // JLM V2: include relations + residential; multi-mirror for Indonesia sparse coverage
+    // Homepass points are building footprints only. A residential land-use
+    // polygon center often falls on the road inside the neighborhood.
     const query = `
       [out:json][timeout:25];
       (
@@ -730,9 +746,8 @@ export class MapService {
         node["building"](around:${r},${lat},${lon});
         relation["building"](around:${r},${lat},${lon});
         way["building:use"="residential"](around:${r},${lat},${lon});
-        way["landuse"="residential"](around:${r},${lat},${lon});
       );
-      out center;
+      out geom;
     `;
 
     const mirrors = [
@@ -741,6 +756,22 @@ export class MapService {
       'https://overpass.openstreetmap.ru/api/interpreter',
     ];
 
+    type Geom = { lat: number; lon: number };
+    const toRing = (geometry?: Geom[]): LngLat[] =>
+      (geometry ?? [])
+        .filter((point) => Number.isFinite(point.lat) && Number.isFinite(point.lon))
+        .map((point) => [point.lon, point.lat] as LngLat);
+    const boundsOf = (ring: LngLat[]) => {
+      const lngs = ring.map((point) => point[0]);
+      const lats = ring.map((point) => point[1]);
+      return {
+        minLng: Math.min(...lngs),
+        minLat: Math.min(...lats),
+        maxLng: Math.max(...lngs),
+        maxLat: Math.max(...lats),
+      };
+    };
+
     const parseBuildings = (data: {
       elements?: Array<{
         id: number;
@@ -748,24 +779,56 @@ export class MapService {
         lat?: number;
         lon?: number;
         center?: { lat: number; lon: number };
-        tags?: { building?: string; landuse?: string };
+        geometry?: Geom[];
+        members?: Array<{ role?: string; geometry?: Geom[] }>;
+        tags?: { building?: string; landuse?: string; 'building:use'?: string };
       }>;
-    }) =>
-      (data.elements || [])
-        .filter((el) => {
-          if (el.type === 'node') return el.lat != null && el.lon != null;
-          return el.center != null && el.center.lat != null && el.center.lon != null;
-        })
-        .map((el) => {
-          const latOut = el.lat ?? el.center!.lat;
-          const lonOut = el.lon ?? el.center!.lon;
-          return {
-            lng: lonOut,
-            lat: latOut,
-            osmId: el.id,
-            type: el.tags?.building || el.tags?.landuse || 'yes',
-          };
+    }) => {
+      const seen = new Set<string>();
+      const buildings: Array<{
+        lng: number;
+        lat: number;
+        osmId: number;
+        type: string;
+        bounds?: { minLng: number; minLat: number; maxLng: number; maxLat: number };
+        placement?: 'footprint' | 'node';
+      }> = [];
+      for (const el of data.elements || []) {
+        if (!el.tags?.building && el.tags?.['building:use'] == null) continue;
+        const label = el.tags?.building || el.tags?.['building:use'] || 'yes';
+        if (el.type === 'node' && el.lat != null && el.lon != null) {
+          const key = `${el.lon.toFixed(7)},${el.lat.toFixed(7)}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          buildings.push({ lng: el.lon, lat: el.lat, osmId: el.id, type: label, placement: 'node' });
+          continue;
+        }
+        const members = el.members ?? [];
+        const outerRings = el.type === 'relation'
+          ? members.filter((member) => member.role === 'outer' || !member.role).map((member) => toRing(member.geometry))
+          : [toRing(el.geometry)];
+        const holes = el.type === 'relation'
+          ? members.filter((member) => member.role === 'inner').map((member) => toRing(member.geometry))
+          : [];
+        const hint: LngLat | undefined = el.center ? [el.center.lon, el.center.lat] : undefined;
+        const ring = outerRings.filter((item) => item.length >= 3).sort((a, b) => b.length - a.length)[0];
+        if (!ring) continue;
+        const inside = interiorBuildingPoint(ring, hint, holes);
+        if (!inside) continue;
+        const key = `${inside[0].toFixed(7)},${inside[1].toFixed(7)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        buildings.push({
+          lng: inside[0],
+          lat: inside[1],
+          osmId: el.id,
+          type: label,
+          bounds: boundsOf(ring),
+          placement: 'footprint',
         });
+      }
+      return buildings;
+    };
 
     let lastErr = '';
     for (const mirror of mirrors) {

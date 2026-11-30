@@ -17,7 +17,15 @@ import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiParam } from '@nestjs/swagger';
 import { MapService } from './map.service';
 import { FtttGisService } from './fttt-gis.service';
-import { CalculateFtttDto, CreateGisTowerDto, UpsertGisTowerDto } from './fttt-gis.dto';
+import {
+  CalculateFtttDto,
+  CreateFiberLinkDto,
+  CreateGisTowerDto,
+  DiscoverFtttDto,
+  RecalculateFtttDto,
+  SaveFtttDraftDto,
+  UpsertGisTowerDto,
+} from './fttt-gis.dto';
 import { parseMvtTilePathParams } from './map-tile-params';
 import { Public } from '../auth/decorators/public.decorator'; // FIX: MVT / MapViewer tanpa JWT
 import { Roles } from '../auth/decorators/roles.decorator'; // FIX: gate GIS endpoints
@@ -89,6 +97,9 @@ const GIS_ROLES = [
   Role.ADMIN,
   Role.MAP_VIEWER, // FIX: JLM read-only GIS access — calculate, layers, clusters, etc.
 ];
+
+// Tower, fiber-link, and planning-draft writes. Map viewers stay read-only.
+const FTTT_WRITE_ROLES = GIS_ROLES.filter((role) => role !== Role.MAP_VIEWER);
 
 @ApiTags('Map')
 @Controller('map')
@@ -339,27 +350,92 @@ export class MapController {
   }
 
   @Post('fttt/towers')
-  @Roles(...GIS_ROLES)
+  @Roles(...FTTT_WRITE_ROLES)
   createFtttTower(@Body() body: CreateGisTowerDto, @Req() req: { user: { userId: string } }) {
     return this.ftttGisService.createTower(body, req.user.userId);
   }
 
   @Patch('fttt/towers/:id')
-  @Roles(...GIS_ROLES)
+  @Roles(...FTTT_WRITE_ROLES)
   updateFtttTower(@Param('id') id: string, @Body() body: UpsertGisTowerDto) {
     return this.ftttGisService.updateTower(id, body);
   }
 
   @Delete('fttt/towers/:id')
-  @Roles(...GIS_ROLES)
+  @Roles(...FTTT_WRITE_ROLES)
   deleteFtttTower(@Param('id') id: string) {
     return this.ftttGisService.deleteTower(id);
   }
 
+  @Get('fttt/fiber-links')
+  @Roles(...GIS_ROLES)
+  listFtttFiberLinks() {
+    return this.ftttGisService.listFiberLinks();
+  }
+
+  @Post('fttt/fiber-links')
+  @Roles(...FTTT_WRITE_ROLES)
+  createFtttFiberLink(@Body() body: CreateFiberLinkDto, @Req() req: { user: { userId: string } }) {
+    return this.ftttGisService.createFiberLink(body, req.user.userId);
+  }
+
+  @Delete('fttt/fiber-links/:id')
+  @Roles(...FTTT_WRITE_ROLES)
+  deleteFtttFiberLink(@Param('id') id: string) {
+    return this.ftttGisService.deleteFiberLink(id);
+  }
+
+  @Post('fttt/discover')
+  @Roles(...GIS_ROLES)
+  discoverFttt(@Body() body: DiscoverFtttDto) {
+    return this.ftttGisService.discover(body);
+  }
+
   @Post('fttt/calculate')
   @Roles(...GIS_ROLES)
-  @TimeoutMs(45000)
+  @TimeoutMs(90000)
   calculateFttt(@Body() body: CalculateFtttDto) {
     return this.ftttGisService.calculate(body);
+  }
+
+  @Post('fttt/recalculate')
+  @Roles(...GIS_ROLES)
+  @TimeoutMs(60000)
+  recalculateFttt(@Body() body: RecalculateFtttDto) {
+    return this.ftttGisService.recalculate(body);
+  }
+
+  @Get('fttt/drafts')
+  @Roles(...GIS_ROLES)
+  listFtttDrafts() {
+    return this.ftttGisService.listDrafts();
+  }
+
+  @Get('fttt/drafts/:id')
+  @Roles(...GIS_ROLES)
+  getFtttDraft(@Param('id') id: string) {
+    return this.ftttGisService.getDraft(id);
+  }
+
+  @Post('fttt/drafts')
+  @Roles(...FTTT_WRITE_ROLES)
+  createFtttDraft(@Body() body: SaveFtttDraftDto, @Req() req: { user: { userId: string } }) {
+    return this.ftttGisService.saveDraft(body, req.user.userId);
+  }
+
+  @Patch('fttt/drafts/:id')
+  @Roles(...FTTT_WRITE_ROLES)
+  updateFtttDraft(
+    @Param('id') id: string,
+    @Body() body: SaveFtttDraftDto,
+    @Req() req: { user: { userId: string } },
+  ) {
+    return this.ftttGisService.saveDraft(body, req.user.userId, id);
+  }
+
+  @Delete('fttt/drafts/:id')
+  @Roles(...FTTT_WRITE_ROLES)
+  deleteFtttDraft(@Param('id') id: string) {
+    return this.ftttGisService.deleteDraft(id);
   }
 }

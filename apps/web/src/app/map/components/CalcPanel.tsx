@@ -11,6 +11,7 @@ import type { FtthCalcApiResponse, OsmElement, TopoExportData } from '../hooks/t
 import { clearPolygonFromMap } from '../hooks/useCalculation';
 import { exportExcel, exportKmz, exportMapImage, exportPdf, type ExcelAreaMeta } from '../hooks/useExports';
 import { toast } from 'sonner';
+import { coveragePercent } from '../utils/odpHomepassCoverage';
 
 export type CalcPanelProps = {
   mapRef: MutableRefObject<maplibregl.Map | null>;
@@ -68,8 +69,17 @@ export type CalcPanelProps = {
     backbone: [number, number],
     target: [number, number],
     drawnPolygon?: [number, number][] | null,
-  ) => Promise<void>;
+    manualRoutes?: import('../utils/sketchCalc').ManualRoutes | null,
+  ) => Promise<{ homepassPoints: Array<{ coords: [number, number]; odpIdx: number }> } | void>;
   handleStartCalc: () => void;
+  /** Pick backbone without discarding a manual design or an existing polygon. */
+  pickBackbone: () => void;
+  /** Calculate from the manual design without drawing a new polygon or radius. */
+  runSketchCalculation: () => Promise<void>;
+  hasManualDesign: boolean;
+  /** True after the user edits a design that already has calculation numbers. */
+  calcStale: boolean;
+  recalculateEditedGeometry: () => Promise<void>;
   /** JLM Issue 3: abort wizard without wiping Gambar Manual */
   abortCalculation: () => void;
   remapBackbone: () => void;
@@ -122,6 +132,11 @@ export function CalcPanel(props: CalcPanelProps) {
     clearTopology,
     renderTopology,
     handleStartCalc,
+    pickBackbone,
+    runSketchCalculation,
+    hasManualDesign,
+    calcStale,
+    recalculateEditedGeometry,
     abortCalculation,
     remapBackbone,
     remapTarget,
@@ -564,6 +579,47 @@ export function CalcPanel(props: CalcPanelProps) {
                       </div>
                     )}
 
+                    {hasManualDesign && (
+                      <button
+                        type="button"
+                        disabled={calculating}
+                        onClick={() => void runSketchCalculation()}
+                        style={{
+                          width: '100%',
+                          marginBottom: 8,
+                          padding: '10px',
+                          borderRadius: 10,
+                          border: 'none',
+                          background: '#1D4ED8',
+                          color: 'white',
+                          cursor: calculating ? 'not-allowed' : 'pointer',
+                          fontSize: 12,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {calculating ? 'Menghitung sketch...' : 'Kalkulasi Sketch'}
+                      </button>
+                    )}
+                    {hasManualDesign && (
+                      <button
+                        type="button"
+                        onClick={() => pickBackbone()}
+                        style={{
+                          width: '100%',
+                          marginBottom: 8,
+                          padding: '10px',
+                          borderRadius: 10,
+                          border: '1px solid #BFDBFE',
+                          background: '#EFF6FF',
+                          color: '#1D4ED8',
+                          cursor: 'pointer',
+                          fontSize: 12,
+                          fontWeight: 700,
+                        }}
+                      >
+                        Tentukan Backbone — desain manual tetap
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleStartCalc()}
@@ -742,6 +798,40 @@ export function CalcPanel(props: CalcPanelProps) {
                 {/* FIX: Enhanced calculation results */}
                 {calcResult && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    {calcStale && (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          background: '#FEF3C7',
+                          border: '1px solid #FCD34D',
+                          fontSize: 12,
+                          color: '#92400E',
+                          lineHeight: 1.5,
+                        }}
+                      >
+                        Perubahan manual belum dihitung ulang. Angka di bawah belum berlaku untuk desain saat ini.
+                        <button
+                          type="button"
+                          disabled={calculating}
+                          onClick={() => void recalculateEditedGeometry()}
+                          style={{
+                            display: 'block',
+                            marginTop: 8,
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            border: 'none',
+                            background: '#D97706',
+                            color: 'white',
+                            cursor: calculating ? 'not-allowed' : 'pointer',
+                            fontSize: 12,
+                            fontWeight: 700,
+                          }}
+                        >
+                          {calculating ? 'Menghitung ulang...' : 'Recalculate'}
+                        </button>
+                      </div>
+                    )}
                     {/* FIX: Category banner */}
                     <div
                       style={{
@@ -814,50 +904,62 @@ export function CalcPanel(props: CalcPanelProps) {
                           manual.
                         </div>
                       )}
-                      {topoExportData?.coverageReport && (
+                    </div>
+
+                    {topoExportData?.coverageReport && (() => {
+                      const report = topoExportData.coverageReport;
+                      const percent = coveragePercent(report.covered, report.totalHomepass);
+                      const coveredWidth = report.totalHomepass > 0
+                        ? (report.covered / report.totalHomepass) * 100
+                        : 0;
+                      const reasons = [
+                        report.reasons.CAPACITY > 0 ? `Keterbatasan kapasitas: ${report.reasons.CAPACITY}` : null,
+                        report.reasons.DISTANCE > 0 ? `Jarak drop: ${report.reasons.DISTANCE}` : null,
+                        report.reasons.NO_ODP > 0 ? `Tanpa ODP: ${report.reasons.NO_ODP}` : null,
+                      ].filter((item): item is string => item != null);
+                      return (
                         <div
                           style={{
-                            fontSize: 11,
-                            marginTop: 6,
-                            lineHeight: 1.45,
-                            color:
-                              topoExportData.coverageReport.unserved > 0 ? '#B45309' : '#166534',
+                            padding: '12px 14px',
+                            borderRadius: 10,
+                            background: '#F8FAFC',
+                            border: '1px solid #E2E8F0',
                           }}
                         >
-                          Homepass: {topoExportData.coverageReport.covered}/
-                          {topoExportData.coverageReport.totalHomepass} tercover ·{' '}
-                          {topoExportData.coverageReport.odpPlaced} ODP
-                          {topoExportData.coverageReport.unserved > 0 && (
-                            <>
-                              {' '}
-                              · {topoExportData.coverageReport.unserved} belum terlayani
-                              {(topoExportData.coverageReport.reasons.CAPACITY > 0 ||
-                                topoExportData.coverageReport.reasons.DISTANCE > 0 ||
-                                topoExportData.coverageReport.reasons.NO_ODP > 0) && (
-                                <>
-                                  {' '}
-                                  (
-                                  {[
-                                    topoExportData.coverageReport.reasons.CAPACITY
-                                      ? `${topoExportData.coverageReport.reasons.CAPACITY} kapasitas`
-                                      : null,
-                                    topoExportData.coverageReport.reasons.DISTANCE
-                                      ? `${topoExportData.coverageReport.reasons.DISTANCE} jarak`
-                                      : null,
-                                    topoExportData.coverageReport.reasons.NO_ODP
-                                      ? `${topoExportData.coverageReport.reasons.NO_ODP} tanpa ODP`
-                                      : null,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(', ')}
-                                  )
-                                </>
-                              )}
-                            </>
-                          )}
+                          <div style={{ fontSize: 12, fontWeight: 800, color: '#0F172A', marginBottom: 8 }}>
+                            Ringkasan Cakupan Homepass
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 8 }}>
+                            <div>
+                              <div style={{ fontSize: 11, color: '#64748B' }}>Total Homepass terhitung</div>
+                              <div style={{ fontSize: 22, fontWeight: 800, color: '#0F172A' }}>{report.totalHomepass}</div>
+                            </div>
+                            <div style={{ textAlign: 'right' }}>
+                              <div style={{ fontSize: 11, color: '#64748B' }}>Persentase Cakupan</div>
+                              <div style={{ fontSize: 22, fontWeight: 800, color: '#0F172A' }}>
+                                {percent == null ? 'Tidak berlaku' : `${percent.toFixed(2)}%`}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', height: 10, borderRadius: 999, overflow: 'hidden', background: '#E2E8F0', marginBottom: 6 }}>
+                            <div style={{ width: `${coveredWidth}%`, background: '#16A34A' }} />
+                            <div style={{ width: `${Math.max(0, 100 - coveredWidth)}%`, background: '#D97706' }} />
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 8 }}>
+                            <span style={{ color: '#166534', fontWeight: 700 }}>Terlayani {report.covered}</span>
+                            <span style={{ color: '#9A3412', fontWeight: 700 }}>Belum terlayani {report.unserved}</span>
+                          </div>
+                          <div style={{ fontSize: 12, color: '#334155', lineHeight: 1.5 }}>
+                            Jumlah ODP: {report.odpPlaced}
+                            {reasons.length > 0 ? ` · ${reasons.join(' · ')}` : ' · Tidak ada homepass belum terlayani'}
+                          </div>
+                          <div style={{ fontSize: 11, color: '#64748B', marginTop: 6, lineHeight: 1.45 }}>
+                            Estimasi densitas area: {calcResult.homepass.estimated}. Ini prakiraan sebelum deteksi, bukan jumlah homepass terhitung.
+                            {calcStale ? ' Angka cakupan ini dari hasil terakhir dan belum dihitung ulang.' : ''}
+                          </div>
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
 
                     {/* FIX: Export buttons — show after calculation */}
                     {calcResult && topologyRendered && (
@@ -1157,9 +1259,13 @@ export function CalcPanel(props: CalcPanelProps) {
                       {[
                         {
                           icon: '🏠',
-                          label: 'Homepass',
-                          value: `~${calcResult.homepass.estimated}`,
-                          sub: `${calcResult.homepass.active} aktif (70%)`,
+                          label: topoExportData?.coverageReport ? 'Homepass terhitung' : 'Estimasi densitas',
+                          value: topoExportData?.coverageReport
+                            ? String(topoExportData.coverageReport.totalHomepass)
+                            : String(calcResult.homepass.estimated),
+                          sub: topoExportData?.coverageReport
+                            ? `Estimasi densitas area: ${calcResult.homepass.estimated}`
+                            : 'Belum ada hasil cakupan',
                         },
                         {
                           icon: '📏',
@@ -2409,13 +2515,22 @@ export function CalcPanel(props: CalcPanelProps) {
                     <button
                       type="button"
                       onClick={() => {
-                        clearTopology(); // FIX: remove topology layers
+                        clearTopology();
                         clearCalcGraphics();
+                        const mmap = mapRef.current;
+                        if (mmap) clearPolygonFromMap(mmap);
+                        polygonMarkersRef.current.forEach((mk) => mk.remove());
+                        polygonMarkersRef.current = [];
+                        setPolygonPoints([]);
+                        setPolygonAreaSqM(null);
+                        setPolygonCentroid(null);
+                        setIsDrawingPolygon(false);
                         setCalcMode('idle');
                         setCalcResult(null);
                         setBackbonePoint(null);
                         setTargetPoint(null);
                         setNearestBackbone(null);
+                        toast.info('Kalkulasi baru. Polygon sebelumnya dihapus. Objek manual dan desain tersimpan tidak dihapus.');
                       }}
                       style={{
                         width: '100%',
