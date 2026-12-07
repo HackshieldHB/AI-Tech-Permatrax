@@ -16,8 +16,6 @@ const HIDE_ON_EDIT_ON = [
   'topo-odc-label',
   'topo-odp-circle',
   'topo-odp-label',
-  'topo-drop-line',
-  'topo-drop-peer-line',
   'topo-closure-circle',
   'topo-closure-label',
   'topo-tiang-circle',
@@ -30,7 +28,9 @@ const NODE_COLORS: Record<string, string> = {
   ODP: '#16A34A',
   SPLITTER: '#EC4899',
   SPLICE: '#F97316',
-  POLE: '#4B5563',
+  POLE: '#9CA3AF',
+  TIANG: '#9CA3AF',
+  CLOSURE: '#F59E0B',
   CONNECTOR: '#14B8A6',
 };
 
@@ -218,10 +218,12 @@ export function useDesignModeMarkers(params: {
   editMode: boolean;
   /** JLM Extra A: keep MANUAL nodes visible during Backbone/Target pick (read-only) */
   forceShowMarkers?: boolean;
+  /** When the calculated topology is on the map, it owns the OLT, ODC, and ODP markers. */
+  topologyRendered?: boolean;
   /** 40, 50, or 60. Used when a finished FO cable should receive poles. */
   poleSpacing?: number;
 }): void {
-  const { mapRef, editMode, forceShowMarkers = false, poleSpacing = 50 } = params;
+  const { mapRef, editMode, forceShowMarkers = false, topologyRendered = false, poleSpacing = 50 } = params;
   const markersRef = useRef<Record<string, maplibregl.Marker>>({});
   const dragStartCoordsRef = useRef<Record<string, [number, number]>>({});
 
@@ -235,6 +237,9 @@ export function useDesignModeMarkers(params: {
       if (!map.getLayer(layerId)) return;
       map.setLayoutProperty(layerId, 'visibility', editMode ? 'none' : 'visible');
     });
+    if (map.getLayer('topo-drop-branch')) {
+      map.setLayoutProperty('topo-drop-branch', 'visibility', editMode ? 'visible' : 'none');
+    }
 
     if (!showMarkers) {
       Object.values(markersRef.current).forEach((marker) => marker.remove());
@@ -247,13 +252,14 @@ export function useDesignModeMarkers(params: {
     const nextMarkers: Record<string, maplibregl.Marker> = {};
 
     for (const [refId, node] of Object.entries(nodes)) {
+      if (topologyRendered && (node.type === 'OLT' || node.type === 'ODC' || node.type === 'ODP')) continue;
       // Read-only markers during calc pick; draggable only in editMode
       if (editMode) {
         nextMarkers[refId] = createDraggableMarker(map, refId, node.coordinates, node.type, dragStartCoordsRef);
       } else {
         const el = document.createElement('div');
         el.style.cssText =
-          'width:14px;height:14px;border-radius:50%;background:#2563EB;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);cursor:pointer;';
+          `width:${node.type === 'POLE' ? 8 : 14}px;height:${node.type === 'POLE' ? 8 : 14}px;border-radius:50%;background:${NODE_COLORS[node.type] ?? '#9CA3AF'};border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);cursor:pointer;`;
         el.title = String(node.type || 'Node');
         nextMarkers[refId] = new maplibregl.Marker({ element: el })
           .setLngLat(node.coordinates)
@@ -315,7 +321,7 @@ export function useDesignModeMarkers(params: {
       markersRef.current = {};
       dragStartCoordsRef.current = {};
     };
-  }, [editMode, forceShowMarkers, mapRef]);
+  }, [editMode, forceShowMarkers, mapRef, topologyRendered]);
 
   useEffect(() => {
     if (!editMode && !forceShowMarkers) return;

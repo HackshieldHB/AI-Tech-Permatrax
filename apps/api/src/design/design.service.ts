@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  HttpException,
   Injectable,
   NotFoundException,
   InternalServerErrorException,
@@ -122,6 +123,7 @@ export class DesignService {
             projectId: input.projectId,
             calcInputs: input.calcInputs as Prisma.InputJsonValue,
             baseTopology: input.baseTopology as Prisma.InputJsonValue,
+            ...(input.sketchTopology ? { sketchTopology: input.sketchTopology as Prisma.InputJsonValue } : {}),
             createdBy,
             status: 'DRAFT',
             version: 1,
@@ -165,7 +167,10 @@ export class DesignService {
             throw new BadRequestException(`Could not resolve endpoints for edge ${fromRef} → ${toRef}`);
           }
 
-          const edgeType = String(f.properties.type);
+          const logicalType = String(f.properties.type);
+          const edgeType = logicalType === 'DROP_CORRIDOR' || logicalType === 'DROP_BRANCH' || logicalType === 'DROP'
+            ? 'DROP'
+            : logicalType;
           const lineJson = JSON.stringify(f.geometry);
           const edgePropsJson = JSON.stringify(f.properties);
           const edgeId = randomUUID();
@@ -190,6 +195,7 @@ export class DesignService {
 
       return this.findOneByIdWithGeometry(createdId);
     } catch (error: any) {
+      if (error instanceof HttpException) throw error;
       // Handle specific Prisma errors
       if (error.code === 'P2002') {
         throw new BadRequestException(
@@ -769,14 +775,18 @@ export class DesignService {
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((row) => {
         const geom = row.geom as GeoJsonLineString;
-        const props = typeof row.properties === 'object' && row.properties !== null ? { ...row.properties } : {};
+        const props = typeof row.properties === 'object' && row.properties !== null
+          ? { ...(row.properties as Record<string, unknown>) }
+          : {};
+        const savedType = typeof props.type === 'string' ? props.type : row.type;
+        const type = savedType === 'DROP_CORRIDOR' || savedType === 'DROP_BRANCH' ? savedType : row.type;
         return {
           type: 'Feature' as const,
           geometry: geom,
           properties: {
             ...props,
             kind: 'edge' as const,
-            type: row.type,
+            type,
           },
         };
       });

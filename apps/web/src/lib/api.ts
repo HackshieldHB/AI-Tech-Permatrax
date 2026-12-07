@@ -46,6 +46,22 @@ async function parseResponseBody<T>(res: Response): Promise<T | null> {
   }
 }
 
+function readableError(value: unknown): string {
+  if (typeof value === 'string') return value.includes('object Object') ? '' : value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) {
+    const parts = value.map(readableError).map((part) => part.trim()).filter(Boolean);
+    return parts.slice(0, 5).join('; ');
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const text = readableError(record.message);
+    const path = Array.isArray(record.path) ? record.path.map((part) => String(part)).filter(Boolean).join('.') : '';
+    if (text) return path ? path + ': ' + text : text;
+  }
+  return '';
+}
+
 async function handle<T>(res: Response, opts?: { silentForbidden?: boolean }): Promise<T> {
   if (res.status === 401) {
     await useAuthStore.getState().logout();
@@ -66,20 +82,7 @@ async function handle<T>(res: Response, opts?: { silentForbidden?: boolean }): P
   }
   if (!res.ok) {
     const err = (await parseResponseBody<Record<string, unknown>>(res)) ?? {};
-    let message = res.statusText;
-    if (typeof err.message === 'string') {
-      message = err.message;
-    } else if (Array.isArray(err.message)) {
-      // Nest / Zod often return message as an array of issue objects or strings
-      message = err.message
-        .map((m) => {
-          if (typeof m === 'string') return m;
-          if (m && typeof m === 'object' && 'message' in m) return String((m as { message: unknown }).message);
-          return JSON.stringify(m);
-        })
-        .filter(Boolean)
-        .join('; ') || res.statusText;
-    }
+    const message = readableError(err.message) || readableError(err) || res.statusText || 'Permintaan gagal.';
     const wrappedError = new Error(message) as Error & { response?: unknown; status?: number }; // FIX: preserve API error body for UI field-level parsing
     wrappedError.response = err;
     wrappedError.status = res.status; // FIX: let callers treat 404 as “not initialized” vs hard failure

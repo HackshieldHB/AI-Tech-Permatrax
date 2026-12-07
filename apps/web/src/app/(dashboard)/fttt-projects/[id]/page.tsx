@@ -1600,11 +1600,11 @@ function DocumentationSection({ project, onRefresh, userRole }: { project: FtttP
             {allDone && <span style={{ marginLeft: 8, fontSize: 11, color: '#1a7f37', fontWeight: 700 }}>✓ Semua Lengkap</span>}
           </p>
           <span style={{ fontSize: 10, padding: '2px 8px', borderRadius: 999, background: '#EDF2F4', color: '#57606a', fontWeight: 600 }}>
-            {project.ftttCompany === 'TELKOM_INFRA' ? 'Telkom Infra' : project.ftttCompany === 'PST' ? 'PST' : 'iFORTE'}
+            {FTTT_COMPANY_LABELS[project.ftttCompany]}
           </span>
         </div>
         <p style={{ margin: '3px 0 0', fontSize: 11, color: '#57606a' }}>
-          Dokumen dikonfigurasi sesuai lifecycle {project.ftttCompany === 'TELKOM_INFRA' ? 'Telkom Infra' : project.ftttCompany === 'PST' ? 'PST' : 'iFORTE'}.
+          Dokumen dikonfigurasi sesuai lifecycle {FTTT_COMPANY_LABELS[project.ftttCompany]}.
           Upload dokumen dilakukan oleh Admin Project; review dan approval oleh PM FTTT.
         </p>
       </div>
@@ -3170,7 +3170,7 @@ function ReconciliationSection({ project, onRefresh, userRole }: { project: Fttt
   return (
     <div>
       <p style={{ fontWeight: 600, fontSize: 13, marginBottom: 12 }}>
-        Dokumen Rekonsiliasi & Billing — {project.ftttCompany === 'TELKOM_INFRA' ? 'Telkom Infra' : project.ftttCompany === 'PST' ? 'PST' : 'iFORTE'}
+        Dokumen Rekonsiliasi & Billing — {FTTT_COMPANY_LABELS[project.ftttCompany]}
       </p>
 
       {docs.map((doc) => {

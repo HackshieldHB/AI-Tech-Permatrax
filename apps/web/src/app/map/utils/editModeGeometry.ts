@@ -11,6 +11,50 @@ export const EDIT_MODE_PRESERVED_SOURCES = [
   'topo-tiang',
 ] as const;
 
+/** Sources edited while Edit Mode is on. Turning Edit Mode off must keep these. */
+export const EDIT_IN_PLACE_SOURCES = new Set<string>([
+  'topo-feeder',
+  'topo-distribution',
+  'topo-backbone',
+  'topo-odc',
+  'topo-odp',
+  'topo-drop',
+  'topo-drop-focus',
+  'topo-tiang',
+  'topo-closure',
+]);
+
+export function shouldRestoreOnEditExit(sourceId: string): boolean {
+  return !EDIT_IN_PLACE_SOURCES.has(sourceId);
+}
+
+let editDirty = false;
+let editBaseline: Array<[string, unknown]> = [];
+
+export function markEditDirty(): void {
+  editDirty = true;
+}
+
+export function hasUnsavedEdits(): boolean {
+  return editDirty;
+}
+
+export function clearEditDirty(): void {
+  editDirty = false;
+}
+
+export function rememberEditBaseline(entries: Array<[string, unknown]>): void {
+  editBaseline = entries.map(([id, data]) => [id, JSON.parse(JSON.stringify(data)) as unknown]);
+  editDirty = false;
+}
+
+export function restoreRememberedBaseline(write: (id: string, data: unknown) => void): void {
+  editBaseline.forEach(([id, data]) => {
+    write(id, JSON.parse(JSON.stringify(data)) as unknown);
+  });
+  editDirty = false;
+}
+
 export type SourceSnapshot = Record<string, unknown>;
 
 export function captureSourceData(read: (id: string) => unknown | null): SourceSnapshot {

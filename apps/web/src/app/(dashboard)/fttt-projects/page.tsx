@@ -11,6 +11,7 @@ import {
   FTTT_PHASE_LABELS,
   FTTT_PROJECT_STATUS_LABELS,
   FtttPhaseStatus,
+  type FtttCompany,
 } from '../../../types/api.types';
 import { io, Socket } from 'socket.io-client';
 import { API_HOST } from '../../../lib/api';
@@ -84,6 +85,7 @@ const COMPANY_COLORS: Record<string, { bg: string; text: string }> = {
   TELKOM_INFRA: { bg: '#FFF8C5', text: '#9a6700' },
   IFORTE:       { bg: '#DDF4FF', text: '#0969DA' },
   PST:          { bg: '#FAEBD7', text: '#8B4513' },
+  JIP:          { bg: '#DAFBE1', text: '#1a7f37' },
 };
 
 // ─── Main page ────────────────────────────────────────────────────────────────
@@ -92,19 +94,25 @@ export default function FtttProjectsPage() {
   const [projects, setProjects] = useState<FtttProject[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
+  const [company, setCompany] = useState<FtttCompany | ''>('');
   const [loading, setLoading] = useState(true);
   const socketRef = useRef<Socket | null>(null);
 
   const load = useCallback(async (p = 1) => {
     setLoading(true);
     try {
-      const res = await apiGetPaginated<FtttProject>('/fttt-projects', { page: p, limit: 20, status: 'all' });
+      const res = await apiGetPaginated<FtttProject>('/fttt-projects', {
+        page: p,
+        limit: 20,
+        status: 'all',
+        ...(company ? { company } : {}),
+      });
       setProjects(res.data ?? []);
       setTotal(res.meta?.total ?? 0);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [company]);
 
   useEffect(() => { void load(page); }, [load, page]);
 
@@ -140,7 +148,21 @@ export default function FtttProjectsPage() {
             {total} project · live progress via WebSocket
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <select
+            aria-label="Filter perusahaan klien"
+            value={company}
+            onChange={(e) => {
+              setCompany(e.target.value as FtttCompany | '');
+              setPage(1);
+            }}
+            style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #D0D7DE', background: '#fff', fontSize: 13 }}
+          >
+            <option value="">Semua perusahaan</option>
+            {(Object.keys(FTTT_COMPANY_LABELS) as FtttCompany[]).map((key) => (
+              <option key={key} value={key}>{FTTT_COMPANY_LABELS[key]}</option>
+            ))}
+          </select>
           <button
             onClick={() => void load(page)}
             style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #D0D7DE', background: '#F6F8FA', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}

@@ -22,6 +22,15 @@ import { ListDesignsQuerySchema } from './dto/list-designs.dto';
 import { UpdateDesignSchema } from './dto/update-design.dto';
 import { DesignService } from './design.service';
 
+function validationMessage(error: { issues: Array<{ path: Array<PropertyKey>; message: string }> }): string {
+  const lines = error.issues.slice(0, 5).map((issue) => {
+    const path = issue.path.map(String).filter((part) => part && part !== 'undefined').join('.');
+    return path ? `${path}: ${issue.message}` : issue.message;
+  });
+  const more = error.issues.length > 5 ? ` (+${error.issues.length - 5} validasi lain)` : '';
+  return `Desain tidak dapat disimpan. ${lines.join('; ')}${more}`;
+}
+
 /**
  * Authorization model (Phase 1):
  *
@@ -58,7 +67,7 @@ export class DesignController {
     @Req() req: Request & { user: AuthUser },
   ) {
     const parsed = CreateDesignSchema.safeParse(body);
-    if (!parsed.success) throw new BadRequestException(parsed.error.issues);
+    if (!parsed.success) throw new BadRequestException(validationMessage(parsed.error));
     return this.designService.createFromCalc(parsed.data, req.user.userId);
   }
 
@@ -70,7 +79,7 @@ export class DesignController {
     @Req() req: Request & { user: AuthUser },
   ) {
     const parsed = ListDesignsQuerySchema.safeParse(query);
-    if (!parsed.success) throw new BadRequestException(parsed.error.issues);
+    if (!parsed.success) throw new BadRequestException(validationMessage(parsed.error));
     // FIX 2: Filter by current user's ID so users only see their own drafts
     return this.designService.listByProject({
       ...parsed.data,
@@ -90,7 +99,7 @@ export class DesignController {
   @ApiOperation({ summary: 'Update design geometry and sketch topology' })
   update(@Param('id') id: string, @Body() body: unknown) {
     const parsed = UpdateDesignSchema.safeParse(body);
-    if (!parsed.success) throw new BadRequestException(parsed.error.issues);
+    if (!parsed.success) throw new BadRequestException(validationMessage(parsed.error));
     return this.designService.update(id, parsed.data);
   }
 
@@ -106,7 +115,7 @@ export class DesignController {
   @ApiOperation({ summary: 'Add one node to an existing design' })
   createNode(@Param('designId') designId: string, @Body() body: unknown) {
     const parsed = CreateDesignNodeSchema.safeParse(body);
-    if (!parsed.success) throw new BadRequestException(parsed.error.issues);
+    if (!parsed.success) throw new BadRequestException(validationMessage(parsed.error));
     return this.designService.createNode(designId, parsed.data);
   }
 
@@ -119,7 +128,7 @@ export class DesignController {
     @Body() body: unknown,
   ) {
     const parsed = PatchDesignNodeSchema.safeParse(body);
-    if (!parsed.success) throw new BadRequestException(parsed.error.issues);
+    if (!parsed.success) throw new BadRequestException(validationMessage(parsed.error));
     return this.designService.updateNode(designId, refId, parsed.data);
   }
 
@@ -135,7 +144,7 @@ export class DesignController {
   @ApiOperation({ summary: 'Add one edge to an existing design' })
   createEdge(@Param('designId') designId: string, @Body() body: unknown) {
     const parsed = CreateDesignEdgeSchema.safeParse(body);
-    if (!parsed.success) throw new BadRequestException(parsed.error.issues);
+    if (!parsed.success) throw new BadRequestException(validationMessage(parsed.error));
     return this.designService.createEdge(designId, parsed.data);
   }
 
@@ -148,7 +157,7 @@ export class DesignController {
     @Body() body: unknown,
   ) {
     const parsed = PatchDesignEdgeSchema.safeParse(body);
-    if (!parsed.success) throw new BadRequestException(parsed.error.issues);
+    if (!parsed.success) throw new BadRequestException(validationMessage(parsed.error));
     return this.designService.updateEdge(designId, refId, parsed.data);
   }
 

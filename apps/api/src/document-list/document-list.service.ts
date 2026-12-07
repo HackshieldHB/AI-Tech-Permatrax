@@ -1041,6 +1041,7 @@ export class DocumentListService {
       case 'TELKOM_INFRA': return 'Telkom Infra';
       case 'IFORTE': return 'iForte';
       case 'PST': return 'PST';
+      case 'JIP': return 'JIP';
       default: return c || 'FTTT';
     }
   }

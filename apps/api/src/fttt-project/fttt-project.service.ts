@@ -85,6 +85,7 @@ import {
   FtttProjectFilterDtoType,
   FTTT_PHASES_BY_COMPANY,
   PHASE_LABELS,
+  TRIGGER_DOC_BY_COMPANY,
   ResolveSanggahDtoType,
   SetPhasePlanDtoType,
   SubmitSanggahDtoType,
@@ -136,6 +137,15 @@ export class FtttProjectService {
     // Issue #5: Only PM_FTTT can initiate a project
     if (userRole !== Role.PM_FTTT) {
       throw new ForbiddenException('Hanya PM FTTT yang dapat membuat Project Initiation');
+    }
+    if (dto.triggerDocType !== TRIGGER_DOC_BY_COMPANY[dto.ftttCompany]) {
+      throw new BadRequestException('Jenis dokumen triggering tidak sesuai dengan perusahaan klien');
+    }
+    if (dto.ftttCompany === FtttCompany.JIP) {
+      const name = (triggerDocFile?.originalname ?? '').toLowerCase();
+      if (!/\.(pdf|xlsx|xls)$/.test(name)) {
+        throw new BadRequestException('Format file tidak sesuai. Gunakan PDF atau Excel (.xlsx / .xls)');
+      }
     }
     const triggerDocUrl = await this.storage.uploadMulterFile(triggerDocFile, 'fttt-trigger', dto.ftttCompany);
 
@@ -771,6 +781,12 @@ export class FtttProjectService {
       throw new BadRequestException('Dokumen triggering hanya dapat diganti pada fase Project Initiation');
     }
     if (!file) throw new BadRequestException('File dokumen wajib diunggah');
+    if (project.ftttCompany === FtttCompany.JIP) {
+      const name = (file.originalname ?? '').toLowerCase();
+      if (!/\.(pdf|xlsx|xls)$/.test(name)) {
+        throw new BadRequestException('Format file tidak sesuai. Gunakan PDF atau Excel (.xlsx / .xls)');
+      }
+    }
     const triggerDocUrl = await this.storage.uploadMulterFile(file, 'fttt-trigger', project.ftttCompany);
     return this.prisma.ftttProject.update({
       where: { id },
@@ -1070,7 +1086,7 @@ export class FtttProjectService {
         if (!reconDocMap.has('JAMINAN_PELAKSANAAN_PST')) {
           reasons.push('Jaminan Pelaksanaan belum diunggah oleh Finance');
         }
-      } else {
+      } else if (company === FtttCompany.IFORTE) {
         // iFORTE (Testing Issues iForte): Finance mengunggah Invoice (berdasarkan
         // BAST/Termin MCV) lalu memonitor pembayaran; project baru bisa Closed
         // setelah invoice ada dan status pembayaran PAID.

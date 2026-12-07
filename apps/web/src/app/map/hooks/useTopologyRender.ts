@@ -9,7 +9,7 @@ import { useAuthStore } from '../../../store/authStore';
 import { useDesignStore } from '../../../store/useDesignStore';
 import { extractHomepassPoints } from '../utils/geojsonMapper';
 import type { ManualRoutes } from '../utils/sketchCalc';
-import { joinRouteToEndpoints, pointInsideBuildingExtent, restoreLockedPrefix, type BuildingExtent } from '../utils/ftthGeometry';
+import { dropFocusParts, isContinuousRouteChain, joinRouteToEndpoints, odpDropColor, ODP_DROP_COLORS, pointInsideBuildingExtent, restoreLockedPrefix, roadAccessPoint, sharedHomepassRouteFeatures, type BuildingExtent, type RoadDropRoute } from '../utils/ftthGeometry';
 import {
   assignHomepassToOdps,
   clusterHomepassForOdp,
@@ -21,7 +21,6 @@ import {
   resolveMaxOdpCap,
   resolveMaxPeerHopM,
   resolveOdpTargetCount,
-  shouldUseSyntheticDensitasFallback,
   summarizeCoverage,
   unservedClusterCentroidAt,
   type CoverageReport,
@@ -31,12 +30,14 @@ import {
 import type { FtthCalcApiResponse, TopoExportData } from './types';
 
 export type LastRenderedGeometry = {
-  oltCoords: [number, number];
-  odcCoords: [number, number];
+  oltCoords: [number, number] | null;
+  odcCoords: [number, number] | null;
   odpPositions: [number, number][];
   feederCoords: [number, number][];
   distRoutes: [number, number][][];
   existingOdpCount?: number;
+  dropCorridor?: [number, number][][];
+  dropBranches?: [number, number][][];
 } | null;
 
 // ── Topology layer ids (verbatim from page.tsx) ───────────────────────────────
@@ -45,6 +46,7 @@ const TOPO_SOURCE_IDS = [
   'topo-feeder', // FIX
   'topo-distribution', // FIX
   'topo-drop', // FIX
+  'topo-drop-focus',
   'topo-homepass', // FIX
   'topo-closure', // FIX: ensure included
   'topo-odc', // FIX
@@ -53,12 +55,27 @@ const TOPO_SOURCE_IDS = [
   'topo-tiang', // FIX: ensure included
 ] as const; // FIX
 
+function odpDropColorExpression(): maplibregl.ExpressionSpecification {
+  return [
+    'match',
+    ['%', ['-', ['to-number', ['get', 'odpIndex'], 1], 1], ODP_DROP_COLORS.length],
+    ...ODP_DROP_COLORS.flatMap((color, index) => [index, color]),
+    ODP_DROP_COLORS[0],
+  ] as unknown as maplibregl.ExpressionSpecification;
+}
+
 // FIX: layer list — all topology layers for safe removal
 const TOPO_LAYER_IDS = [
   'topo-feeder-line', // FIX
+  'topo-feeder-line-straight',
   'topo-dist-line', // FIX
   'topo-dist-line-straight', // GIS Issue 4: dashed fallback overlay
   'topo-drop-line', // FIX
+  'topo-drop-fallback',
+  'topo-drop-branch',
+  'topo-drop-focus-road',
+  'topo-drop-focus-fallback',
+  'topo-drop-focus-branch',
   'topo-drop-peer-line', // JLM V3: peer-to-peer Homepass drops
   'topo-homepass-circle', // FIX: reserved id if used
   'topo-homepass-label', // FIX: restore stored homepass labels
@@ -181,6 +198,20 @@ async function backendSnap(
   }
 }
 
+function buildingQueryBox(points: [number, number][]) {
+  const lngs = points.map((point) => point[0]);
+  const lats = points.map((point) => point[1]);
+  const midLat = (Math.min(...lats) + Math.max(...lats)) / 2;
+  const padLat = 40 / 111320;
+  const padLng = 40 / (111320 * Math.max(0.2, Math.cos((midLat * Math.PI) / 180)));
+  return {
+    south: Math.min(...lats) - padLat,
+    west: Math.min(...lngs) - padLng,
+    north: Math.max(...lats) + padLat,
+    east: Math.max(...lngs) + padLng,
+  };
+}
+
 // FIX: get OSM buildings via backend proxy (returns source for JLM V2 detection UX)
 async function backendBuildings(
   apiBase: string, // FIX
@@ -188,6 +219,7 @@ async function backendBuildings(
   lat: number, // FIX
   lon: number, // FIX
   radiusM: number, // FIX
+  bbox?: { south: number; west: number; north: number; east: number },
 ): Promise<{
   buildings: Array<{
     lng: number;
@@ -200,8 +232,19 @@ async function backendBuildings(
   source: string;
 }> {
   try {
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lon: String(lon),
+      radius: String(Math.min(radiusM, 2000)),
+    });
+    if (bbox) {
+      params.set('south', String(bbox.south));
+      params.set('west', String(bbox.west));
+      params.set('north', String(bbox.north));
+      params.set('east', String(bbox.east));
+    }
     const res = await fetch(
-      `${apiBase}/map/buildings?lat=${lat}&lon=${lon}&radius=${Math.min(radiusM, 2000)}`, // FIX
+      `${apiBase}/map/buildings?${params.toString()}`, // FIX
       {
         headers: {
           Authorization: `Bearer ${token}`, // FIX
@@ -778,12 +821,14 @@ function syntheticInsideBoundary(
 
 /** Phase 2: constructs GeoJSON for POST /api/design (topology contract — nodes/edges with refIds). */
 export function buildDesignGeometry(args: {
-  backbone: [number, number];
-  odcPoint: [number, number];
+  backbone: [number, number] | null;
+  odcPoint: [number, number] | null;
   odpPositions: [number, number][];
   feederCoords: [number, number][];
   distRoutes: [number, number][][];
   existingOdpCount?: number;
+  dropCorridor?: [number, number][][];
+  dropBranches?: [number, number][][];
 }): FeatureCollection {
   type NodeKind = 'node';
   type EdgeKind = 'edge';
@@ -800,17 +845,55 @@ export function buildDesignGeometry(args: {
   const oltRefId = crypto.randomUUID();
   const odcRefId = crypto.randomUUID();
   const odpRefIds = args.odpPositions.map(() => crypto.randomUUID());
+  const nearestOdpRef = (point: [number, number]): string => {
+    let best = odpRefIds[0] ?? oltRefId;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    args.odpPositions.forEach((odp, index) => {
+      const distance = haversineM(point[1], point[0], odp[1], odp[0]);
+      if (distance < bestDistance && odpRefIds[index]) {
+        bestDistance = distance;
+        best = odpRefIds[index];
+      }
+    });
+    return best;
+  };
+  const pushLine = (
+    coordinates: [number, number][],
+    type: 'FEEDER' | 'DISTRIBUTION' | 'DROP_CORRIDOR' | 'DROP_BRANCH',
+    fromRef: string,
+    toRef: string,
+    routeSource: 'osrm' | 'manual',
+  ) => {
+    if (coordinates.length < 2 || !fromRef || !toRef) return;
+    feats.push({
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates },
+      properties: {
+        kind: 'edge' satisfies EdgeKind,
+        refId: crypto.randomUUID(),
+        type,
+        fromRef,
+        toRef,
+        length_m: routeLenM(coordinates),
+        route_source: routeSource,
+      },
+    });
+  };
 
-  feats.push({
-    type: 'Feature',
-    geometry: { type: 'Point', coordinates: args.backbone },
-    properties: { kind: 'node' satisfies NodeKind, type: 'OLT', refId: oltRefId },
-  });
-  feats.push({
-    type: 'Feature',
-    geometry: { type: 'Point', coordinates: args.odcPoint },
-    properties: { kind: 'node' satisfies NodeKind, type: 'ODC', refId: odcRefId },
-  });
+  if (args.backbone) {
+    feats.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: args.backbone },
+      properties: { kind: 'node' satisfies NodeKind, type: 'OLT', refId: oltRefId },
+    });
+  }
+  if (args.odcPoint) {
+    feats.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: args.odcPoint },
+      properties: { kind: 'node' satisfies NodeKind, type: 'ODC', refId: odcRefId },
+    });
+  }
   args.odpPositions.forEach((coords, i) => {
     feats.push({
       type: 'Feature',
@@ -824,37 +907,22 @@ export function buildDesignGeometry(args: {
     });
   });
 
-  feats.push({
-    type: 'Feature',
-    geometry: { type: 'LineString', coordinates: args.feederCoords },
-    properties: {
-      kind: 'edge' satisfies EdgeKind,
-      refId: crypto.randomUUID(),
-      type: 'FEEDER',
-      fromRef: oltRefId,
-      toRef: odcRefId,
-      length_m: routeLenM(args.feederCoords),
-      route_source: 'osrm',
-    },
+  if (args.backbone && args.odcPoint) pushLine(args.feederCoords, 'FEEDER', oltRefId, odcRefId, 'osrm');
+
+  (args.dropCorridor ?? []).forEach((routeCoords) => {
+    const anchor = nearestOdpRef(routeCoords[0] ?? args.odcPoint);
+    pushLine(routeCoords, 'DROP_CORRIDOR', anchor, anchor, 'manual');
+  });
+  (args.dropBranches ?? []).forEach((routeCoords) => {
+    const anchor = nearestOdpRef(routeCoords[0] ?? args.odcPoint);
+    pushLine(routeCoords, 'DROP_BRANCH', anchor, anchor, 'manual');
   });
 
   args.distRoutes.forEach((routeCoords, segIdx) => {
-    const fromRef = segIdx === 0 ? odcRefId : odpRefIds[segIdx - 1];
+    const fromRef = segIdx === 0 ? (args.odcPoint ? odcRefId : odpRefIds[0]) : odpRefIds[segIdx - 1];
     const toRef = odpRefIds[segIdx];
     if (!fromRef || !toRef) return;
-    feats.push({
-      type: 'Feature',
-      geometry: { type: 'LineString', coordinates: routeCoords },
-      properties: {
-        kind: 'edge' satisfies EdgeKind,
-        refId: crypto.randomUUID(),
-        type: 'DISTRIBUTION',
-        fromRef,
-        toRef,
-        length_m: routeLenM(routeCoords),
-        route_source: 'osrm',
-      },
-    });
+    pushLine(routeCoords, 'DISTRIBUTION', fromRef, toRef, 'osrm');
   });
 
   return { type: 'FeatureCollection', features: feats };
@@ -892,6 +960,7 @@ export function useTopologyRender(args: {
       layerId: string;
       ev: 'click' | 'mouseenter' | 'mouseleave';
       fn: (e: maplibregl.MapLayerMouseEvent) => void;
+      mapLevel?: boolean;
     }>
   >([]);
 
@@ -899,9 +968,10 @@ export function useTopologyRender(args: {
   const clearTopology = useCallback(() => {
     const map = mapRef.current; // FIX
     if (!map) return; // FIX
-    topoHandlersRef.current.forEach(({ layerId, ev, fn }) => {
+    topoHandlersRef.current.forEach(({ layerId, ev, fn, mapLevel }) => {
       try {
-        map.off(ev, layerId, fn); // FIX
+        if (mapLevel) map.off(ev, fn);
+        else map.off(ev, layerId, fn); // FIX
       } catch {
         /* FIX: silent */ // FIX
       }
@@ -1009,12 +1079,16 @@ export function useTopologyRender(args: {
               ) + 100;
           }
           queryRadius = Math.min(queryRadius, 2000);
+          const polygonBox = drawnPolygon && drawnPolygon.length >= 3
+            ? buildingQueryBox(drawnPolygon)
+            : undefined;
           const fetched = await backendBuildings(
             apiBase,
             authToken,
             target[1],
             target[0],
             queryRadius,
+            polygonBox,
           );
           osmBuildingsRaw = fetched.buildings;
           buildingsSource = fetched.source;
@@ -1027,6 +1101,7 @@ export function useTopologyRender(args: {
               target[1],
               target[0],
               retryR,
+              polygonBox,
             );
             if (retry.buildings.length > 0) {
               osmBuildingsRaw = retry.buildings;
@@ -1063,56 +1138,14 @@ export function useTopologyRender(args: {
           }
         }
 
-        // JLM V2/V4: densitas fallback only when allowed (never for ODP 1:8 — Issue 1)
-        let usedSyntheticHomepass = false;
-        if (
-          kmzCustomers.length === 0 &&
-          osmBuildings.length === 0 &&
-          shouldUseSyntheticDensitasFallback(odpCapacityVal, false, 0)
-        ) {
-          const estimated = Math.max(
-            0,
-            Math.min(400, Number(result.homepass?.estimated) || Number(result.equipment?.odp?.count) * odpCapacityVal || 24),
-          );
-          if (estimated > 0) {
-            const synth = syntheticInsideBoundary(
-              target[0],
-              target[1],
-              estimated,
-              boundary.type === 'polygon'
-                ? { type: 'polygon', points: boundary.points }
-                : { type: 'circle', radiusM: boundary.radiusM },
-              Math.round(target[0] * 1000 + target[1] * 1000),
-            );
-            osmBuildings = synth.map((p, i) => ({
-              lng: p.lng,
-              lat: p.lat,
-              osmId: -(i + 1),
-              type: 'synthetic',
-            }));
-            usedSyntheticHomepass = osmBuildings.length > 0;
-            if (usedSyntheticHomepass) {
-              toast.warning(
-                buildingsSource === 'error'
-                  ? `③ OSM gagal diambil — memakai ${osmBuildings.length} Homepass estimasi densitas`
-                  : `③ OSM kosong di area — memakai ${osmBuildings.length} Homepass estimasi densitas`,
-              );
-            } else {
-              toast.warning(
-                '③ Tidak ada Homepass terdeteksi (OSM kosong/gagal & estimasi tidak bisa ditempatkan). Unggah KMZ pelanggan jika tersedia.',
-              );
-            }
-          } else {
-            toast.warning(
-              '③ Tidak ada Homepass terdeteksi di area. Unggah KMZ pelanggan atau perbesar Polygon/Radius.',
-            );
-          }
-        } else if (kmzCustomers.length === 0 && osmBuildings.length === 0) {
+        // Random dots inside the polygon land in the street. Only real building footprints are drawn.
+        const usedSyntheticHomepass = false;
+        if (kmzCustomers.length === 0 && osmBuildings.length === 0) {
           // JLM V4 Issue 1: 1:8 must stay on building coordinates — never random densitas
           toast.warning(
             odpCapacityVal === 8
               ? '③ OSM kosong/gagal — kapasitas 1:8 membutuhkan Homepass pada bangunan. Unggah KMZ pelanggan atau coba Kalkulasi lagi.'
-              : '③ Tidak ada Homepass terdeteksi di area. Unggah KMZ pelanggan atau perbesar Polygon/Radius.',
+              : '③ Bangunan OSM di area ini tidak terambil. Titik homepass tidak disebar di jalan. Coba Kalkulasi lagi atau unggah KMZ pelanggan.',
           );
         } else if (kmzCustomers.length === 0) {
           toast.info(`③ ${osmBuildings.length} Homepass dari OSM (${buildingsSource})`);
@@ -1471,7 +1504,7 @@ export function useTopologyRender(args: {
         // Prefer 1 multi-route call when chain is short; else throttle parallel /map/route
         let distRoutes: [number, number][][] = [];
         let distRouteIsStraight: boolean[] = [];
-        if (cascadeRoutes.length > 0 && cascadeRoutes.length <= 12) {
+        if (isContinuousRouteChain(cascadeRoutes) && cascadeRoutes.length > 0 && cascadeRoutes.length <= 12) {
           const waypoints: Array<[number, number]> = [cascadeRoutes[0][0]];
           cascadeRoutes.forEach(([, to]) => waypoints.push(to));
           const segments = await backendMultiRoute(apiBase, authToken, waypoints);
@@ -1570,6 +1603,27 @@ export function useTopologyRender(args: {
           covered: h.covered, // FIX
         })); // FIX
 
+        const directDrops = validHomepass.filter(
+          (hp) => hp.covered && !hp.viaPeer && hp.odpIdx >= 0 && odpPositions[hp.odpIdx],
+        );
+        if (directDrops.length > 0) {
+          toast.info('⑤b Menghitung jalur jalan dari ODP ke Homepass...');
+        }
+        const roadDrops = await mapPool(directDrops, 4, async (hp) => {
+          const odp = odpPositions[hp.odpIdx];
+          const routed = await backendRoute(apiBase, authToken, odp[0], odp[1], hp.coords[0], hp.coords[1]);
+          const raw = routed.coordinates?.length >= 2 ? routed.coordinates : [odp, hp.coords as [number, number]];
+          const access = roadAccessPoint(raw, hp.coords);
+          return {
+            homepass: hp.coords,
+            road: joinRouteToEndpoints(raw, odp, access).coordinates,
+            fallback: routed.source === 'straight' || raw.length <= 2,
+            odpIndex: hp.odpIdx + 1,
+          };
+        });
+        const sharedDrops = sharedHomepassRouteFeatures(roadDrops);
+        const dropFallbackCount = roadDrops.filter((route) => route.fallback).length;
+
         // ── STEP ⑥: Render all layers ───────────────────
         clearTopology();
         toast.info('⑥ Merender topologi di peta...'); // FIX
@@ -1604,12 +1658,27 @@ export function useTopologyRender(args: {
           id: 'topo-feeder-line', // FIX
           type: 'line', // FIX
           source: 'topo-feeder', // FIX
+          filter: ['!=', ['get', 'isStraight'], true],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
           paint: {
             'line-color': '#EF4444', // FIX: feeder red
             'line-width': 4, // FIX
             'line-opacity': 0.9, // FIX
           },
         }); // FIX
+        safeAddLayer({
+          id: 'topo-feeder-line-straight',
+          type: 'line',
+          source: 'topo-feeder',
+          filter: ['==', ['get', 'isStraight'], true],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-color': '#F59E0B',
+            'line-width': 4,
+            'line-opacity': 0.9,
+            'line-dasharray': [2, 2],
+          },
+        });
 
         // FIX: distribution uses cascade routes (chain topology)
         safeAddSource('topo-distribution', {
@@ -1632,6 +1701,7 @@ export function useTopologyRender(args: {
           type: 'line', // FIX
           source: 'topo-distribution', // FIX
           filter: ['!=', ['get', 'isStraight'], true], // GIS Issue 4: hanya rute jalan
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
           paint: {
             'line-color': '#3B82F6', // FIX: distribusi blue
             'line-width': 2.5, // FIX
@@ -1645,6 +1715,7 @@ export function useTopologyRender(args: {
           type: 'line',
           source: 'topo-distribution',
           filter: ['==', ['get', 'isStraight'], true],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
           paint: {
             'line-color': '#F59E0B',
             'line-width': 2.5,
@@ -1653,51 +1724,109 @@ export function useTopologyRender(args: {
           },
         });
 
+        const peerDropFeatures = validHomepass
+          .filter((hp) => hp.covered && hp.viaPeer && hp.odpIdx >= 0 && odpPositions[hp.odpIdx])
+          .flatMap((hp) => {
+            const peer = typeof hp.peerIdx === 'number' ? validHomepass[hp.peerIdx] : undefined;
+            if (!peer?.covered) return [];
+            return [{
+              type: 'Feature' as const,
+              geometry: { type: 'LineString' as const, coordinates: [peer.coords, hp.coords] },
+              properties: { role: 'peer', fallback: 0 },
+            }];
+          });
         safeAddSource('topo-drop', {
-          type: 'geojson', // FIX
+          type: 'geojson',
           data: {
-            type: 'FeatureCollection', // FIX
-            // Direct ODP→HP drops + JLM V3 peer→HP cascade drops (unserved completion)
-            features: validHomepass
-              .filter((hp) => hp.covered && hp.odpIdx >= 0 && odpPositions[hp.odpIdx]) // FIX
-              .map((hp) => {
-                const peer =
-                  hp.viaPeer &&
-                  typeof hp.peerIdx === 'number' &&
-                  validHomepass[hp.peerIdx]?.covered
-                    ? validHomepass[hp.peerIdx]
-                    : null;
-                const from = peer ? peer.coords : odpPositions[hp.odpIdx];
-                return {
-                  type: 'Feature' as const, // FIX
-                  geometry: {
-                    type: 'LineString' as const, // FIX
-                    coordinates: [from, hp.coords], // FIX
-                  },
-                  properties: { viaPeer: peer ? 1 : 0 }, // FIX
-                };
-              }), // FIX
+            type: 'FeatureCollection',
+            features: [
+              ...sharedDrops.corridor.map((segment, index) => ({
+                type: 'Feature' as const,
+                geometry: { type: 'LineString' as const, coordinates: segment.coordinates },
+                properties: { role: 'corridor', cableId: `drop-corridor-${index}`, fallback: segment.fallback ? 1 : 0, odpIndex: segment.odpIndex },
+              })),
+              ...sharedDrops.branches.map((coordinates, index) => ({
+                type: 'Feature' as const,
+                geometry: { type: 'LineString' as const, coordinates },
+                properties: { role: 'branch', cableId: `drop-branch-${index}`, fallback: 0 },
+              })),
+              ...peerDropFeatures,
+            ],
           },
-        }); // FIX
+        });
         safeAddLayer({
-          id: 'topo-drop-line', // FIX
-          type: 'line', // FIX
-          source: 'topo-drop', // FIX
-          filter: ['!=', ['get', 'viaPeer'], 1],
+          id: 'topo-drop-line',
+          type: 'line',
+          source: 'topo-drop',
+          filter: ['all', ['==', ['get', 'role'], 'corridor'], ['!=', ['get', 'fallback'], 1]],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
           paint: {
-            'line-color': '#111827', // FIX: drop dark gray
-            'line-width': 0.8, // FIX
-            'line-opacity': 0.6, // FIX
-            'line-dasharray': [2, 2], // FIX
+            'line-color': odpDropColorExpression(),
+            'line-width': 4,
+            'line-opacity': 0.95,
           },
-        }); // FIX
+        });
+        safeAddLayer({
+          id: 'topo-drop-fallback',
+          type: 'line',
+          source: 'topo-drop',
+          filter: ['all', ['==', ['get', 'role'], 'corridor'], ['==', ['get', 'fallback'], 1]],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-color': '#F59E0B',
+            'line-width': 2.2,
+            'line-opacity': 0.95,
+            'line-dasharray': [2, 2],
+          },
+        });
+        safeAddLayer({
+          id: 'topo-drop-branch',
+          type: 'line',
+          source: 'topo-drop',
+          filter: ['==', ['get', 'role'], 'branch'],
+          layout: { 'line-cap': 'round', 'line-join': 'round', visibility: 'none' },
+          paint: { 'line-color': '#16A34A', 'line-width': 1.6, 'line-opacity': 0.95 },
+        });
+        safeAddSource('topo-drop-focus', {
+          type: 'geojson',
+          data: { type: 'FeatureCollection', features: [] },
+        });
+        safeAddLayer({
+          id: 'topo-drop-focus-road',
+          type: 'line',
+          source: 'topo-drop-focus',
+          filter: ['all', ['==', ['get', 'kind'], 'road'], ['!=', ['get', 'fallback'], 1]],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': odpDropColorExpression(), 'line-width': 6, 'line-opacity': 1 },
+        });
+        safeAddLayer({
+          id: 'topo-drop-focus-fallback',
+          type: 'line',
+          source: 'topo-drop-focus',
+          filter: ['all', ['==', ['get', 'kind'], 'road'], ['==', ['get', 'fallback'], 1]],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-color': '#F59E0B',
+            'line-width': 4,
+            'line-opacity': 1,
+            'line-dasharray': [2, 2],
+          },
+        });
+        safeAddLayer({
+          id: 'topo-drop-focus-branch',
+          type: 'line',
+          source: 'topo-drop-focus',
+          filter: ['==', ['get', 'kind'], 'branch'],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': '#16A34A', 'line-width': 3, 'line-opacity': 1 },
+        });
         safeAddLayer({
           id: 'topo-drop-peer-line',
           type: 'line',
           source: 'topo-drop',
-          filter: ['==', ['get', 'viaPeer'], 1],
+          filter: ['==', ['get', 'role'], 'peer'],
           paint: {
-            'line-color': '#DC2626', // JLM V3 illustration: peer cascade in red
+            'line-color': '#DC2626',
             'line-width': 1.2,
             'line-opacity': 0.85,
             'line-dasharray': [1.5, 1.5],
@@ -1963,6 +2092,7 @@ export function useTopologyRender(args: {
               geometry: { type: 'Point', coordinates: [lng, lat] }, // FIX
               properties: {
                 label: `ODP-${i + 1}`, // FIX
+                odpIndex: i + 1,
                 capacity: result.equipment.odp.capacity, // FIX
                 // JLM Issue 3A: port utilization (covered homepass served / total ports)
                 portUsage: odpLoad[i] ?? 0, // FIX
@@ -1978,7 +2108,7 @@ export function useTopologyRender(args: {
           source: 'topo-odp', // FIX
           paint: {
             'circle-radius': 8, // FIX: ODP dark green
-            'circle-color': '#16A34A', // FIX
+            'circle-color': odpDropColorExpression(),
             'circle-stroke-color': 'white', // FIX
             'circle-stroke-width': 2.5, // FIX
             'circle-opacity': 1.0, // FIX
@@ -2029,19 +2159,52 @@ export function useTopologyRender(args: {
           },
         }); // FIX
 
+        let dropPick = false;
+        const dropByHomepass = new Map<string, RoadDropRoute>();
+        roadDrops.forEach((route) => {
+          dropByHomepass.set(`${route.homepass[0].toFixed(6)},${route.homepass[1].toFixed(6)}`, route);
+        });
+        const setDropFocus = (features: Feature[]) => {
+          const source = map.getSource('topo-drop-focus') as maplibregl.GeoJSONSource | undefined;
+          source?.setData({ type: 'FeatureCollection', features });
+          if (map.getLayer('topo-drop-line')) {
+            map.setPaintProperty('topo-drop-line', 'line-opacity', features.length > 0 ? 0.28 : 0.95);
+          }
+        };
+        const focusFeaturesForRoute = (route: RoadDropRoute, includeBranch: boolean): Feature[] => {
+          const parts = dropFocusParts(route);
+          const features: Feature[] = [{
+            type: 'Feature',
+            geometry: { type: 'LineString', coordinates: parts.road },
+            properties: { kind: 'road', odpIndex: route.odpIndex ?? 1, fallback: route.fallback ? 1 : 0 },
+          }];
+          if (includeBranch && parts.branch) {
+            features.push({
+              type: 'Feature',
+              geometry: { type: 'LineString', coordinates: parts.branch },
+              properties: { kind: 'branch', odpIndex: route.odpIndex ?? 1, fallback: 0 },
+            });
+          }
+          return features;
+        };
+
         const addClickPopup = (
           layerId: string, // FIX
           htmlFn: (props: Record<string, unknown> | null | undefined, lngLat: maplibregl.LngLat) => string, // FIX
+          onSelect?: (props: Record<string, unknown> | null | undefined, lngLat: maplibregl.LngLat) => void,
         ) => {
           const onClick = (e: maplibregl.MapLayerMouseEvent) => {
+            dropPick = true;
             if (!e.features?.length) return; // FIX
             const geometry = e.features[0].geometry;
             const stored = geometry?.type === 'Point'
               ? new maplibregl.LngLat(geometry.coordinates[0], geometry.coordinates[1])
               : e.lngLat;
-            new maplibregl.Popup({ maxWidth: '220px' }) // FIX
+            const props = e.features[0].properties as Record<string, unknown>;
+            onSelect?.(props, stored);
+            new maplibregl.Popup({ maxWidth: '240px' }) // FIX
               .setLngLat(stored) // FIX
-              .setHTML(htmlFn(e.features[0].properties as Record<string, unknown>, stored)) // FIX
+              .setHTML(htmlFn(props, stored)) // FIX
               .addTo(map); // FIX
           }; // FIX
           const onEnter = () => {
@@ -2091,28 +2254,43 @@ export function useTopologyRender(args: {
             `</table></div>`, // FIX
         ); // FIX
         // FIX: enhanced ODP popup with full device info
-        addClickPopup('topo-odp-circle', (p, ll) => // FIX
-          `<div style="font-family:sans-serif;padding:6px;min-width:180px">` + // FIX
-            `<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">` + // FIX
-            `<div style="width:10px;height:10px;border-radius:50%;background:#16A34A;flex-shrink:0"></div>` + // FIX
-            `<b style="color:#16A34A;font-size:13px">${String(p?.label ?? 'ODP')}</b></div>` + // FIX
-            `<table style="width:100%;border-collapse:collapse;font-size:11px">` + // FIX
-            `<tr><td style="color:#6B7280;padding:2px 0">Tipe</td>` + // FIX
-            `<td style="font-weight:600">ODP ${p?.capacity}-port</td></tr>` + // FIX
-            `<tr><td style="color:#6B7280;padding:2px 0">Splitter</td>` + // FIX
-            `<td style="font-weight:600">1:${p?.capacity} passive</td></tr>` + // FIX
-            `<tr><td style="color:#6B7280;padding:2px 0">Asal</td>` + // FIX
-            `<td style="font-weight:600">${p?.origin === 'imported' ? 'Imported' : 'Generated'}</td></tr>` + // FIX
-            `<tr><td style="color:#6B7280;padding:2px 0">Koordinat</td>` + // FIX
-            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}</td></tr>` + // FIX
-            `</table></div>`, // FIX
-        ); // FIX
+        addClickPopup('topo-odp-circle', (p, ll) => {
+          const color = odpDropColor(Number(p?.odpIndex) || 1);
+          return `<div style="font-family:sans-serif;padding:6px;min-width:180px">` +
+            `<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">` +
+            `<div style="width:10px;height:10px;border-radius:50%;background:${color};flex-shrink:0"></div>` +
+            `<b style="color:${color};font-size:13px">${String(p?.label ?? 'ODP')}</b></div>` +
+            `<table style="width:100%;border-collapse:collapse;font-size:11px">` +
+            `<tr><td style="color:#6B7280;padding:2px 0">Tipe</td>` +
+            `<td style="font-weight:600">ODP ${p?.capacity}-port</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 0">Splitter</td>` +
+            `<td style="font-weight:600">1:${p?.capacity} passive</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 0">Asal</td>` +
+            `<td style="font-weight:600">${p?.origin === 'imported' ? 'Imported' : 'Generated'}</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 0">Jalur</td>` +
+            `<td style="font-weight:600">Kabel di jalan disorot. Klik homepass untuk cabang ke rumah.</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 0">Koordinat</td>` +
+            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}</td></tr>` +
+            `</table></div>`;
+        }, (p) => {
+          const index = Number(p?.odpIndex);
+          const routes = roadDrops.filter((route) => route.odpIndex === index);
+          const alongRoad = routes.filter((route) => !route.fallback);
+          const shown = alongRoad.length > 0 ? alongRoad : routes;
+          setDropFocus(shown.flatMap((route) => focusFeaturesForRoute(route, false)));
+        });
         addClickPopup('topo-ont-circle', (p, ll) => {
           const covered = Number(p?.covered) === 1 ? 'Terlayani' : 'Belum terlayani';
           const odp = Number(p?.odpIndex) > 0 ? `ODP-${p?.odpIndex}` : 'Tidak ada';
           const source = p?.placementSource ? String(p.placementSource) : '';
           const footprint = p?.footprintStatus ? String(p.footprintStatus) : '';
           const osmId = p?.osmId ? String(p.osmId) : '';
+          const route = dropByHomepass.get(`${ll.lng.toFixed(6)},${ll.lat.toFixed(6)}`);
+          const pathNote = !route
+            ? ''
+            : route.fallback
+              ? 'Belum mengikuti jalan. Garis oranye putus-putus bukan jalur tervalidasi.'
+              : `${odp} menyusuri jalan, lalu cabang pendek dari tepi jalan ke bangunan ini.`;
           return `<div style="font-family:sans-serif;padding:6px;min-width:180px">` +
             `<b style="color:#16A34A">Homepass</b>` +
             `<table style="width:100%;border-collapse:collapse;font-size:11px;margin-top:4px">` +
@@ -2121,11 +2299,24 @@ export function useTopologyRender(args: {
             `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Longitude</td><td style="font-weight:600">${ll.lng.toFixed(6)}</td></tr>` +
             `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Cakupan</td><td style="font-weight:600">${covered}</td></tr>` +
             `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">ODP</td><td style="font-weight:600">${odp}</td></tr>` +
+            (pathNote ? `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Jalur</td><td style="font-weight:600">${pathNote}</td></tr>` : '') +
             (source ? `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Sumber</td><td style="font-weight:600">${source}</td></tr>` : '') +
             (osmId ? `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Bangunan</td><td style="font-weight:600">OSM ${osmId}</td></tr>` : '') +
             (footprint ? `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Footprint</td><td style="font-weight:600">${footprint}</td></tr>` : '') +
             `</table></div>`;
+        }, (_props, ll) => {
+          const route = dropByHomepass.get(`${ll.lng.toFixed(6)},${ll.lat.toFixed(6)}`);
+          setDropFocus(route ? focusFeaturesForRoute(route, true) : []);
         });
+        const onMapClick = () => {
+          if (dropPick) {
+            dropPick = false;
+            return;
+          }
+          setDropFocus([]);
+        };
+        map.on('click', onMapClick);
+        topoHandlersRef.current.push({ layerId: '', ev: 'click', fn: onMapClick, mapLevel: true });
         if (map.getLayer('topo-tiang-circle')) {
           addClickPopup('topo-tiang-circle', (p, ll) =>
             `<div style="font-family:sans-serif;padding:6px;min-width:180px">` +
@@ -2166,6 +2357,9 @@ export function useTopologyRender(args: {
           odpLoad, // JLM Issue 3A: per-ODP load
           odpCapacity: odpCapacityVal, // JLM Issue 3A
           straightRouteCount,
+          dropFallbackCount,
+          dropCorridor: sharedDrops.corridor.map((segment) => segment.coordinates),
+          dropBranches: sharedDrops.branches,
           existingOdpCount: lockedExistingOdps.length,
           coverageReport,
         }); // FIX
@@ -2180,18 +2374,22 @@ export function useTopologyRender(args: {
           feederCoords,
           distRoutes,
           existingOdpCount: lockedExistingOdps.length,
+          dropCorridor: sharedDrops.corridor.map((segment) => segment.coordinates),
+          dropBranches: sharedDrops.branches,
         });
         const existingNote =
           lockedExistingOdps.length > 0 ? ` · ${lockedExistingOdps.length} ODP existing` : '';
         const straightNote =
-          straightRouteCount > 0 ? ` · ${straightRouteCount} jalur fallback lurus` : '';
+          straightRouteCount > 0 ? ` · ${straightRouteCount} jalur distribusi fallback lurus` : '';
+        const dropNote =
+          dropFallbackCount > 0 ? ` · ${dropFallbackCount} drop homepass tanpa rute jalan` : '';
         const coverageToast = formatCoverageToast(coverageReport, odpCapacityVal);
         const placementNote = usedSyntheticHomepass
           ? ' Titik homepass adalah estimasi densitas, bukan lokasi rumah yang terverifikasi.'
           : kmzCustomers.length === 0 && osmBuildings.length > 0
             ? ' Titik homepass mengikuti bangunan OSM, bukan verifikasi lapangan.'
             : '';
-        const toastMsg = `${coverageToast.message}${existingNote}${straightNote}${placementNote}`;
+        const toastMsg = `${coverageToast.message}${existingNote}${straightNote}${dropNote}${placementNote}`;
         if (coverageToast.ok && !usedSyntheticHomepass) toast.success(toastMsg);
         else toast.warning(toastMsg);
         return {
@@ -2249,6 +2447,17 @@ export function useTopologyRender(args: {
         const distributionFeatures = edgeFeatures.filter(
           (f) => (f.properties as Record<string, unknown>)?.type === 'DISTRIBUTION',
         );
+        const lineOf = (feature: Feature) =>
+          ((feature.geometry as { coordinates?: [number, number][] } | undefined)?.coordinates ?? [])
+            .filter((point) => Array.isArray(point) && point.length >= 2);
+        const dropCorridor = edgeFeatures
+          .filter((f) => (f.properties as Record<string, unknown>)?.type === 'DROP_CORRIDOR')
+          .map(lineOf)
+          .filter((coords) => coords.length >= 2);
+        const dropBranches = edgeFeatures
+          .filter((f) => (f.properties as Record<string, unknown>)?.type === 'DROP_BRANCH')
+          .map(lineOf)
+          .filter((coords) => coords.length >= 2);
 
         const oltCoords = (oltFeature?.geometry as { coordinates?: [number, number] } | undefined)
           ?.coordinates;
@@ -2300,7 +2509,20 @@ export function useTopologyRender(args: {
             id: 'topo-feeder-line',
             type: 'line',
             source: 'topo-feeder',
+            filter: ['!=', ['get', 'isStraight'], true],
             paint: { 'line-color': '#EF4444', 'line-width': 4, 'line-opacity': 0.9 },
+          });
+          safeAddLayer({
+            id: 'topo-feeder-line-straight',
+            type: 'line',
+            source: 'topo-feeder',
+            filter: ['==', ['get', 'isStraight'], true],
+            paint: {
+              'line-color': '#F59E0B',
+              'line-width': 4,
+              'line-opacity': 0.9,
+              'line-dasharray': [2, 2],
+            },
           });
         }
 
@@ -2321,6 +2543,43 @@ export function useTopologyRender(args: {
             type: 'line',
             source: 'topo-distribution',
             paint: { 'line-color': '#3B82F6', 'line-width': 2.5, 'line-opacity': 0.85 },
+          });
+        }
+
+        if (dropCorridor.length > 0 || dropBranches.length > 0) {
+          safeAddSource('topo-drop', {
+            type: 'geojson',
+            data: {
+              type: 'FeatureCollection',
+              features: [
+                ...dropCorridor.map((coordinates, index) => ({
+                  type: 'Feature' as const,
+                  geometry: { type: 'LineString' as const, coordinates },
+                  properties: { role: 'corridor', cableId: `drop-corridor-${index}`, fallback: 0 },
+                })),
+                ...dropBranches.map((coordinates, index) => ({
+                  type: 'Feature' as const,
+                  geometry: { type: 'LineString' as const, coordinates },
+                  properties: { role: 'branch', cableId: `drop-branch-${index}`, fallback: 0 },
+                })),
+              ],
+            },
+          });
+          safeAddLayer({
+            id: 'topo-drop-line',
+            type: 'line',
+            source: 'topo-drop',
+            filter: ['==', ['get', 'role'], 'corridor'],
+            layout: { 'line-cap': 'round', 'line-join': 'round' },
+            paint: { 'line-color': odpDropColorExpression(), 'line-width': 4, 'line-opacity': 0.95 },
+          });
+          safeAddLayer({
+            id: 'topo-drop-branch',
+            type: 'line',
+            source: 'topo-drop',
+            filter: ['==', ['get', 'role'], 'branch'],
+            layout: { 'line-cap': 'round', 'line-join': 'round', visibility: 'none' },
+            paint: { 'line-color': '#16A34A', 'line-width': 1.6, 'line-opacity': 0.95 },
           });
         }
 
@@ -2517,6 +2776,8 @@ export function useTopologyRender(args: {
           homepassPoints: storedHomepass,
           feederCoords: feederCoords ?? undefined,
           distRoutes,
+          dropCorridor,
+          dropBranches,
           odpLoad: storedOdpLoad,
           odpCapacity: storedCapacity,
           existingOdpCount: odpFeatures.filter(
@@ -2530,6 +2791,8 @@ export function useTopologyRender(args: {
           odpPositions,
           feederCoords: feederCoords ?? [],
           distRoutes,
+          dropCorridor,
+          dropBranches,
           existingOdpCount: odpFeatures.filter(
             (feature) => (feature.properties as { origin?: string } | null)?.origin === 'imported',
           ).length,
@@ -2554,14 +2817,13 @@ export function useTopologyRender(args: {
     setLastRenderedGeometry((prev) => (prev ? { ...prev, ...patch } : prev));
     setTopoExportData((prev) => {
       if (!prev) return prev;
-      return {
-        ...prev,
-        ...(patch.oltCoords ? { backbone: patch.oltCoords } : {}),
-        ...(patch.odcCoords ? { odcPoint: patch.odcCoords } : {}),
-        ...(patch.odpPositions ? { odpPositions: patch.odpPositions } : {}),
-        ...(patch.feederCoords ? { feederCoords: patch.feederCoords } : {}),
-        ...(patch.distRoutes ? { distRoutes: patch.distRoutes } : {}),
-      };
+      const next = { ...prev };
+      if (patch.oltCoords !== undefined) next.backbone = patch.oltCoords ?? undefined;
+      if (patch.odcCoords !== undefined) next.odcPoint = patch.odcCoords ?? undefined;
+      if (patch.odpPositions !== undefined) next.odpPositions = patch.odpPositions;
+      if (patch.feederCoords !== undefined) next.feederCoords = patch.feederCoords;
+      if (patch.distRoutes !== undefined) next.distRoutes = patch.distRoutes;
+      return next;
     });
   }, []);
 

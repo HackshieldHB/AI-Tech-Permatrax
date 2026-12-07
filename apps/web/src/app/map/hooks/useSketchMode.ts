@@ -7,6 +7,7 @@ import { useCommandStore } from '../../../store/useCommandStore';
 import * as turf from '@turf/turf';
 import { toast } from 'sonner';
 import { polesAlongLine } from '../utils/polePlacement';
+import { markEditDirty } from '../utils/editModeGeometry';
 
 export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
   const drawRef = useRef<MapboxDraw | null>(null);
@@ -132,6 +133,7 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
         });
         // @ts-ignore - MapboxDraw types sometimes conflict with Maplibre, ignore it for now
         map.addControl(drawRef.current, 'top-right');
+        try { drawRef.current.changeMode('draw_line_string'); } catch { /* control is already in draw mode */ }
         
         // Load existing sketch data if any
         if (sketchTopology?.features?.length > 0) {
@@ -168,7 +170,23 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
       };
       
       const onDrawCreate = (event: { features?: Array<{ id?: string | number; geometry?: { type?: string; coordinates?: number[][] } }> }) => {
+        const tool = useDesignStore.getState().activeTool;
+        const cableType = tool === 'add-edge-feeder'
+          ? 'FEEDER'
+          : tool === 'add-edge-distribution'
+            ? 'DISTRIBUTION'
+            : tool === 'add-edge-drop'
+              ? 'DROP'
+              : '';
+        if (cableType && drawRef.current) {
+          for (const feature of event.features ?? []) {
+            if (feature.id == null) continue;
+            drawRef.current.setFeatureProperty(String(feature.id), 'cableType', cableType);
+          }
+        }
         updateStore();
+        markEditDirty();
+        try { drawRef.current?.changeMode('draw_line_string'); } catch { /* draw control may already be closing */ }
         try {
           let added = 0;
           for (const feature of event.features ?? []) {
@@ -298,7 +316,18 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
         type: 'line',
         source: SRC,
         filter: ['any', ['==', ['geometry-type'], 'LineString'], ['==', ['geometry-type'], 'Polygon']],
-        paint: { 'line-color': '#10B981', 'line-width': 3, 'line-opacity': sketchOpacity },
+        paint: {
+          'line-color': [
+            'match',
+            ['coalesce', ['get', 'cableType'], ''],
+            'FEEDER', '#EF4444',
+            'DISTRIBUTION', '#3B82F6',
+            'DROP', '#0F766E',
+            '#10B981',
+          ],
+          'line-width': 3,
+          'line-opacity': sketchOpacity,
+        },
       });
       map.addLayer({
         id: 'sketch-static-point',

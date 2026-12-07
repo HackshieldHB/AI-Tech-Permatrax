@@ -4,6 +4,8 @@ import maplibregl from 'maplibre-gl';
 import {
   EDIT_MODE_PRESERVED_SOURCES,
   readGeoJsonSourceData,
+  rememberEditBaseline,
+  shouldRestoreOnEditExit,
   shouldRestoreSource,
 } from '../utils/editModeGeometry';
 
@@ -32,20 +34,21 @@ export function useDesignModeSync(params: {
     if (!map) return;
 
     const snapshot = new Map<string, SourceSnapshot>();
+    const entries: Array<[string, unknown]> = [];
     for (const id of EDIT_MODE_PRESERVED_SOURCES) {
       const source = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
       const data = readGeoJsonSourceData(source);
       if (!source || data == null) continue;
       snapshot.set(id, { source, data: JSON.parse(JSON.stringify(data)) as unknown });
+      entries.push([id, data]);
     }
+    rememberEditBaseline(entries);
 
     return () => {
       const activeMap = mapRef.current;
       if (!activeMap) return;
       snapshot.forEach((saved, id) => {
-        // Feeder, distribution, and OLT are edited in place. Restoring the
-        // entry snapshot would discard that geometry when Edit Mode turns off.
-        if (id === 'topo-feeder' || id === 'topo-distribution' || id === 'topo-backbone') return;
+        if (!shouldRestoreOnEditExit(id)) return;
         const current = activeMap.getSource(id) as maplibregl.GeoJSONSource | undefined;
         if (!shouldRestoreSource(saved.source, current) || !current) return;
         current.setData(saved.data as Parameters<maplibregl.GeoJSONSource['setData']>[0]);

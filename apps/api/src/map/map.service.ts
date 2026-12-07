@@ -705,6 +705,7 @@ export class MapService {
     lat: number,
     lon: number,
     radiusM: number,
+    bbox?: { south: number; west: number; north: number; east: number },
   ): Promise<{
     buildings: Array<{
       lng: number;
@@ -719,7 +720,17 @@ export class MapService {
   }> {
     // FIX: cache key
     const r = Math.min(radiusM, 2000); // FIX: cap at 2km
-    const cacheKey = `map:buildings:v5:${lat.toFixed(4)},${lon.toFixed(4)},${r}`; // FIX
+    const box = bbox
+      && [bbox.south, bbox.west, bbox.north, bbox.east].every((n) => Number.isFinite(n))
+      && bbox.south < bbox.north
+      && bbox.west < bbox.east
+      && bbox.south >= -90 && bbox.north <= 90
+      && bbox.west >= -180 && bbox.east <= 180
+      ? bbox
+      : undefined;
+    const cacheKey = box
+      ? `map:buildings:v9:box:${box.south.toFixed(5)},${box.west.toFixed(5)},${box.north.toFixed(5)},${box.east.toFixed(5)}`
+      : `map:buildings:v9:${lat.toFixed(4)},${lon.toFixed(4)},${r}`; // FIX
     const cached = await this.redisJsonGet<{
       buildings: Array<{
         lng: number;
@@ -737,23 +748,21 @@ export class MapService {
       return cached; // FIX
     }
 
-    // Homepass points are building footprints only. A residential land-use
-    // polygon center often falls on the road inside the neighborhood.
+    const area = box
+      ? `(${box.south},${box.west},${box.north},${box.east})`
+      : `(around:${r},${lat},${lon})`;
+    // Center is the middle of each building and is small enough to return before the
+    // request times out. Full geometry from the busy public mirrors was coming back empty.
     const query = `
-      [out:json][timeout:25];
-      (
-        way["building"](around:${r},${lat},${lon});
-        node["building"](around:${r},${lat},${lon});
-        relation["building"](around:${r},${lat},${lon});
-        way["building:use"="residential"](around:${r},${lat},${lon});
-      );
-      out geom;
+      [out:json][timeout:12];
+      way["building"]${area};
+      out center;
     `;
 
     const mirrors = [
+      'https://overpass.openstreetmap.fr/api/interpreter',
       'https://overpass-api.de/api/interpreter',
-      'https://overpass.kumi.systems/api/interpreter',
-      'https://overpass.openstreetmap.ru/api/interpreter',
+      'https://lz4.overpass-api.de/api/interpreter',
     ];
 
     type Geom = { lat: number; lon: number };
@@ -796,13 +805,7 @@ export class MapService {
       for (const el of data.elements || []) {
         if (!el.tags?.building && el.tags?.['building:use'] == null) continue;
         const label = el.tags?.building || el.tags?.['building:use'] || 'yes';
-        if (el.type === 'node' && el.lat != null && el.lon != null) {
-          const key = `${el.lon.toFixed(7)},${el.lat.toFixed(7)}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          buildings.push({ lng: el.lon, lat: el.lat, osmId: el.id, type: label, placement: 'node' });
-          continue;
-        }
+        if (el.type === 'node') continue;
         const members = el.members ?? [];
         const outerRings = el.type === 'relation'
           ? members.filter((member) => member.role === 'outer' || !member.role).map((member) => toRing(member.geometry))
@@ -812,18 +815,21 @@ export class MapService {
           : [];
         const hint: LngLat | undefined = el.center ? [el.center.lon, el.center.lat] : undefined;
         const ring = outerRings.filter((item) => item.length >= 3).sort((a, b) => b.length - a.length)[0];
-        if (!ring) continue;
-        const inside = interiorBuildingPoint(ring, hint, holes);
-        if (!inside) continue;
-        const key = `${inside[0].toFixed(7)},${inside[1].toFixed(7)}`;
+        const inside = ring ? interiorBuildingPoint(ring, hint, holes) : null;
+        const center = el.center && Number.isFinite(el.center.lat) && Number.isFinite(el.center.lon)
+          ? [el.center.lon, el.center.lat] as LngLat
+          : null;
+        const point = inside ?? center;
+        if (!point) continue;
+        const key = `${point[0].toFixed(7)},${point[1].toFixed(7)}`;
         if (seen.has(key)) continue;
         seen.add(key);
         buildings.push({
-          lng: inside[0],
-          lat: inside[1],
+          lng: point[0],
+          lat: point[1],
           osmId: el.id,
           type: label,
-          bounds: boundsOf(ring),
+          ...(ring ? { bounds: boundsOf(ring) } : {}),
           placement: 'footprint',
         });
       }
@@ -840,21 +846,25 @@ export class MapService {
             'User-Agent': 'PermaTrax-GIS/1.0',
           },
           body: `data=${encodeURIComponent(query)}`,
-          signal: AbortSignal.timeout(28000),
+          signal: AbortSignal.timeout(12000),
         });
         if (!res.ok) throw new Error(`Overpass HTTP ${res.status} (${mirror})`);
         const data = await res.json();
         const buildings = parseBuildings(data);
+        // An empty reply from a busy mirror is not proof the neighborhood has no buildings.
+        if (buildings.length === 0) {
+          lastErr = `empty (${mirror})`;
+          this.logger.warn(`Overpass mirror returned no buildings (${mirror})`);
+          continue;
+        }
         const result = {
           buildings,
           total: buildings.length,
-          source: buildings.length > 0 ? 'OSM Overpass' : 'OSM empty',
+          source: 'OSM Overpass',
         };
         // Cache non-empty 30m. Do NOT cache empty — Overpass flakiness was poisoning
         // Homepass placement into random densitas (JLM V4 Issue 1, esp. ODP 1:8).
-        if (buildings.length > 0) {
-          await this.redisJsonSet(cacheKey, result, 1800);
-        }
+        await this.redisJsonSet(cacheKey, result, 1800);
         this.logger.debug(`Overpass buildings: ${buildings.length} in ${r}m via ${mirror}`);
         return result;
       } catch (err: unknown) {

@@ -36,6 +36,17 @@ export const FTTT_PHASES_BY_COMPANY: Record<FtttCompany, FtttPhase[]> = {
     FtttPhase.RECONCILIATION,
     FtttPhase.CLOSING,
   ],
+  // Same phase list as Telkom Infra and iForte. PST-only Procurement is not added.
+  JIP: [
+    FtttPhase.INITIATION,
+    FtttPhase.SITE_INITIATION,
+    FtttPhase.SURVEY,
+    FtttPhase.PREPARATION,
+    FtttPhase.IMPLEMENTATION,
+    FtttPhase.DOCUMENTATION,
+    FtttPhase.RECONCILIATION,
+    FtttPhase.CLOSING,
+  ],
 };
 
 export const PHASE_LABELS: Record<FtttPhase, string> = {
@@ -54,6 +65,15 @@ export const COMPANY_LABELS: Record<FtttCompany, string> = {
   TELKOM_INFRA: 'Telkom Infra',
   IFORTE:       'iForte',
   PST:          'PST',
+  JIP:          'JIP',
+};
+
+/** Triggering document that belongs to each client. JIP is not mapped onto PO, Sitelist, or BOQ. */
+export const TRIGGER_DOC_BY_COMPANY: Record<FtttCompany, FtttDocType> = {
+  TELKOM_INFRA: FtttDocType.PO_CONTRACT,
+  IFORTE:       FtttDocType.SITELIST,
+  PST:          FtttDocType.BOQ_TOS,
+  JIP:          FtttDocType.TRIGGERING,
 };
 
 // ─── DTOs ─────────────────────────────────────────────────────────────────────

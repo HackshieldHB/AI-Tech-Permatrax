@@ -32,12 +32,14 @@ export type DesignDetail = DesignSummary & {
 };
 
 export type BuildDesignGeometryInput = {
-  backbone: [number, number];
-  odcPoint: [number, number];
+  backbone: [number, number] | null;
+  odcPoint: [number, number] | null;
   odpPositions: [number, number][];
   feederCoords: [number, number][];
   distRoutes: [number, number][][];
   existingOdpCount?: number;
+  dropCorridor?: [number, number][][];
+  dropBranches?: [number, number][][];
 };
 
 export type SaveArgs = {
@@ -126,6 +128,7 @@ export function useDesign(args: {
           calcInputs: saveArgs.calcInputs,
           baseTopology: saveArgs.baseTopology,
           geometry,
+          sketchTopology: store.sketchTopology ?? { type: 'FeatureCollection', features: [] },
         });
         setLoadedDesignId(created.id);
         useDesignStore.getState().hydrate(created.id, created, created.calcInputs, created.baseTopology, created.sketchTopology);

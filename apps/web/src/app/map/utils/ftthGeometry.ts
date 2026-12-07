@@ -23,15 +23,39 @@ export function measureCableGeometry(args: {
   distribution: LngLat[][];
   designFeeders: LngLat[][];
   designDistribution: LngLat[][];
-}): { feederActualM: number; distributionActualM: number } {
-  const feederActualM = args.feeder && args.feeder.length >= 2
-    ? polylineLengthM(args.feeder)
-    : args.designFeeders.reduce((sum, line) => sum + polylineLengthM(line), 0);
+  sketchFeeders?: LngLat[][];
+  sketchDistribution?: LngLat[][];
+  dropLines?: LngLat[][];
+}): { feederActualM: number; distributionActualM: number; dropActualM?: number } {
+  const topoFeeder = args.feeder && args.feeder.length >= 2 ? polylineLengthM(args.feeder) : 0;
+  const feederActualM = topoFeeder
+    + args.designFeeders.reduce((sum, line) => sum + polylineLengthM(line), 0)
+    + (args.sketchFeeders ?? []).reduce((sum, line) => sum + polylineLengthM(line), 0);
   const mapped = args.distribution.filter((line) => line.length >= 2);
-  const distributionActualM = mapped.length > 0
+  const distributionActualM = (mapped.length > 0
     ? mapped.reduce((sum, line) => sum + polylineLengthM(line), 0)
-    : args.designDistribution.reduce((sum, line) => sum + polylineLengthM(line), 0);
-  return { feederActualM, distributionActualM };
+    : args.designDistribution.reduce((sum, line) => sum + polylineLengthM(line), 0))
+    + (args.sketchDistribution ?? []).reduce((sum, line) => sum + polylineLengthM(line), 0);
+  const dropActualM = args.dropLines?.reduce((sum, line) => sum + polylineLengthM(line), 0);
+  return { feederActualM, distributionActualM, dropActualM };
+}
+
+/** Manual sketch lines kept beside the AI sources. cableType is stamped when the edge tool is active. */
+export function sketchLinesOfType(
+  features: Array<{ geometry?: { type?: string; coordinates?: unknown }; properties?: Record<string, unknown> | null }>,
+  cableType: string,
+): LngLat[][] {
+  return features.flatMap((feature) => {
+    if (feature.geometry?.type !== 'LineString' || String(feature.properties?.cableType ?? '') !== cableType) return [];
+    if (!Array.isArray(feature.geometry.coordinates)) return [];
+    const line = feature.geometry.coordinates.flatMap((point) => {
+      if (!Array.isArray(point) || point.length < 2) return [];
+      const lng = Number(point[0]);
+      const lat = Number(point[1]);
+      return Number.isFinite(lng) && Number.isFinite(lat) ? [[lng, lat] as LngLat] : [];
+    });
+    return line.length >= 2 ? [line] : [];
+  });
 }
 
 export function polylineLengthM(line: LngLat[]): number {
@@ -69,9 +93,176 @@ export function joinRouteToEndpoints(
   const endGap = gapM(oriented[oriented.length - 1], end);
   const startConnected = startGap <= maxGapM;
   const endConnected = endGap <= maxGapM;
+  // A near end replaces the road vertex. A farther end keeps that vertex and adds
+  // the equipment coordinate, so the cable still meets the symbol.
   if (startConnected) oriented[0] = [start[0], start[1]];
+  else oriented.unshift([start[0], start[1]]);
   if (endConnected) oriented[oriented.length - 1] = [end[0], end[1]];
+  else oriented.push([end[0], end[1]]);
   return { coordinates: oriented, startConnected, endConnected };
+}
+
+export function roadAccessPoint(route: LngLat[], homepass: LngLat): LngLat {
+  if (route.length === 0) return homepass;
+  const ends = [route[0], route[route.length - 1]];
+  return ends.reduce((closest, point) =>
+    haversineMeters(point[1], point[0], homepass[1], homepass[0])
+      < haversineMeters(closest[1], closest[0], homepass[1], homepass[0])
+      ? point
+      : closest,
+  );
+}
+
+export type RoadDropRoute = {
+  homepass: LngLat;
+  road: LngLat[];
+  fallback: boolean;
+  odpIndex?: number;
+};
+
+export const ODP_DROP_COLORS = ['#0F766E', '#DB2777', '#0369A1', '#A16207', '#0E7490', '#9D174D', '#155E75', '#9A3412'];
+
+/** The line end that already sits on `at`, when that gap is within maxMeters. */
+export function lineEndTouching(line: LngLat[], at: LngLat, maxMeters = 80): 'start' | 'end' | null {
+  if (line.length < 2) return null;
+  const startGap = haversineMeters(line[0][1], line[0][0], at[1], at[0]);
+  const endGap = haversineMeters(line[line.length - 1][1], line[line.length - 1][0], at[1], at[0]);
+  if (startGap <= endGap && startGap <= maxMeters) return 'start';
+  if (endGap <= maxMeters) return 'end';
+  return null;
+}
+
+/** A sketched or hand-drawn cable keeps its intermediate vertices. */
+export function isManualCableProperties(properties: Record<string, unknown> | null | undefined): boolean {
+  const origin = String(properties?.origin ?? '').toUpperCase();
+  const route = String(properties?.route_source ?? properties?.routeSource ?? '').toLowerCase();
+  return origin === 'MANUAL' || route === 'manual';
+}
+
+/**
+ * Move one connected cable with the equipment.
+ * Automatic routes take the road path from the new point to the unchanged far end.
+ * A straight fallback is marked so it is not drawn as a validated road route.
+ * Manual cables only move the connected endpoint.
+ */
+export function reconcileMovedLine(
+  line: LngLat[],
+  from: LngLat,
+  to: LngLat,
+  routed: LngLat[] | null,
+  options?: { manual?: boolean; fallback?: boolean; maxMeters?: number },
+): { coordinates: LngLat[]; fallback: boolean } | null {
+  const maxMeters = options?.maxMeters ?? 80;
+  if (!lineEndTouching(line, from, maxMeters)) return null;
+  if (options?.manual || !routed || routed.length < 2) {
+    const moved = retargetLineEnd(line, from, to, maxMeters);
+    return moved ? { coordinates: moved, fallback: false } : null;
+  }
+  const touch = lineEndTouching(line, from, maxMeters);
+  const far = touch === 'start' ? line[line.length - 1] : line[0];
+  const joined = joinRouteToEndpoints(routed, to, far);
+  return { coordinates: joined.coordinates, fallback: options?.fallback === true || routed.length <= 2 };
+}
+
+/** Keep the homepass coordinate. Move only the end that was on the old equipment or road access. */
+export function reattachBranchEnd(branch: LngLat[], from: LngLat, access: LngLat, maxMeters = 80): LngLat[] | null {
+  const touch = lineEndTouching(branch, from, maxMeters);
+  if (!touch) return null;
+  const next = branch.map((point) => [point[0], point[1]] as LngLat);
+  if (touch === 'start') next[0] = [access[0], access[1]];
+  else next[next.length - 1] = [access[0], access[1]];
+  return next;
+}
+
+/** Points already represented within radiusM count once. */
+export function distinctLngLats(points: LngLat[], radiusM = 25): LngLat[] {
+  const kept: LngLat[] = [];
+  for (const point of points) {
+    const seen = kept.some(
+      (existing) => haversineMeters(existing[1], existing[0], point[1], point[0]) <= radiusM,
+    );
+    if (!seen) kept.push(point);
+  }
+  return kept;
+}
+
+/** Move the line end that already sits on the equipment. The other end stays put. */
+export function retargetLineEnd(line: LngLat[], from: LngLat, to: LngLat, maxMeters = 25): LngLat[] | null {
+  if (line.length < 2) return null;
+  const startGap = haversineMeters(line[0][1], line[0][0], from[1], from[0]);
+  const endGap = haversineMeters(line[line.length - 1][1], line[line.length - 1][0], from[1], from[0]);
+  const next = line.map((point) => [point[0], point[1]] as LngLat);
+  if (startGap <= endGap && startGap <= maxMeters) {
+    next[0] = [to[0], to[1]];
+    return next;
+  }
+  if (endGap <= maxMeters) {
+    next[next.length - 1] = [to[0], to[1]];
+    return next;
+  }
+  return null;
+}
+
+export function odpDropColor(odpIndex: number): string {
+  const slot = (Math.max(1, odpIndex) - 1) % ODP_DROP_COLORS.length;
+  return ODP_DROP_COLORS[slot];
+}
+
+function routeKey(point: LngLat): string {
+  return `${Math.round(point[0] * 1e5)},${Math.round(point[1] * 1e5)}`;
+}
+
+/** Road line for one homepass, plus the short hop from the road to the building. */
+export function dropFocusParts(route: RoadDropRoute): { road: LngLat[]; branch: LngLat[] | null } {
+  const road = route.road.filter((point) => Number.isFinite(point[0]) && Number.isFinite(point[1]));
+  const access = road[road.length - 1];
+  if (!access || routeKey(access) === routeKey(route.homepass)) return { road, branch: null };
+  return {
+    road,
+    branch: [[access[0], access[1]], [route.homepass[0], route.homepass[1]]],
+  };
+}
+
+export function sharedHomepassRouteFeatures(routes: RoadDropRoute[]): {
+  corridor: Array<{ coordinates: LngLat[]; fallback: boolean; odpIndex: number }>;
+  branches: LngLat[][];
+} {
+  const ordered = [...routes].sort((a, b) => Number(a.fallback) - Number(b.fallback));
+  const seen = new Set<string>();
+  const corridor: Array<{ coordinates: LngLat[]; fallback: boolean; odpIndex: number }> = [];
+  const branches: LngLat[][] = [];
+  for (const route of ordered) {
+    const road = route.road.filter((point) => Number.isFinite(point[0]) && Number.isFinite(point[1]));
+    for (let i = 1; i < road.length; i++) {
+      const left = routeKey(road[i - 1]);
+      const right = routeKey(road[i]);
+      if (left === right) continue;
+      const key = left < right ? `${left}|${right}` : `${right}|${left}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      corridor.push({
+        coordinates: [[road[i - 1][0], road[i - 1][1]], [road[i][0], road[i][1]]],
+        fallback: route.fallback,
+        odpIndex: route.odpIndex ?? 1,
+      });
+    }
+    const access = road[road.length - 1];
+    if (!access || routeKey(access) === routeKey(route.homepass)) continue;
+    branches.push([[access[0], access[1]], [route.homepass[0], route.homepass[1]]]);
+  }
+  return { corridor, branches };
+}
+
+/** True when each segment begins at the previous segment's end. Separate ODC branches are not one route. */
+export function isContinuousRouteChain(segments: LngLat[][]): boolean {
+  return segments.every((segment, index) => {
+    if (segment.length < 2) return false;
+    if (index === 0) return true;
+    const previous = segments[index - 1];
+    const end = previous[previous.length - 1];
+    const start = segment[0];
+    return !!end && !!start && start[0] === end[0] && start[1] === end[1];
+  });
 }
 
 /** True when the candidate sits in the interior of a known building extent. */
@@ -151,18 +342,21 @@ function replaceQty(row: CostRow, meters: number): CostRow {
  */
 export function reconcileEngineering<T extends EngineeringResult>(
   previous: T,
-  measured: { feederActualM: number; distributionActualM: number },
+  measured: { feederActualM: number; distributionActualM: number; dropActualM?: number; odpCount?: number; odcCount?: number },
 ): { ok: true; result: T } | { ok: false; error: string } {
   if (!previous?.cable?.breakdown || !previous.equipment || !previous.costEstimation) {
     return { ok: false, error: 'Hasil perhitungan sebelumnya tidak lengkap.' };
   }
-  if (!(measured.feederActualM > 0) && !(measured.distributionActualM > 0)) {
+  const hasDrop = typeof measured.dropActualM === 'number';
+  if (!(measured.feederActualM > 0) && !(measured.distributionActualM > 0) && !hasDrop) {
     return { ok: false, error: 'Geometri kabel tidak cukup untuk dihitung ulang.' };
   }
   const next = JSON.parse(JSON.stringify(previous)) as T;
+  if (typeof measured.odpCount === 'number' && measured.odpCount >= 0) next.equipment.odp.count = measured.odpCount;
+  if (typeof measured.odcCount === 'number' && measured.odcCount >= 0) next.equipment.odc.count = measured.odcCount;
   const feederM = Math.round(Math.max(0, measured.feederActualM) * CABLE_BUFFER);
   const distributionM = Math.round(Math.max(0, measured.distributionActualM) * CABLE_BUFFER);
-  const dropM = next.cable.breakdown.dropM;
+  const dropM = hasDrop ? Math.round(Math.max(0, measured.dropActualM ?? 0) * CABLE_BUFFER) : next.cable.breakdown.dropM;
   const oldFeeder = previous.cable.breakdown.feederM;
   const oldDist = previous.cable.breakdown.distributionM;
   const oldRoute = previous.route.totalM;
@@ -175,8 +369,8 @@ export function reconcileEngineering<T extends EngineeringResult>(
   next.route.distributionM = distributionM;
   next.route.totalM = feederM + distributionM;
 
-  const odcCount = previous.equipment.odc.count;
-  const odpCount = previous.equipment.odp.count;
+  const odcCount = next.equipment.odc.count;
+  const odpCount = next.equipment.odp.count;
   const inline = Math.ceil(next.route.totalM / 500);
   next.equipment.closure.inline = inline;
   next.equipment.closure.total = inline + odcCount;
@@ -206,6 +400,15 @@ export function reconcileEngineering<T extends EngineeringResult>(
     }
     if (row.item.startsWith('Kabel Distribusi')) {
       return { ...replaceQty(row, distributionM), idr: scaleMoney(row.idr, oldDist, distributionM) };
+    }
+    if (row.item.startsWith('Kabel Drop') && hasDrop) {
+      return { ...replaceQty(row, dropM), idr: scaleMoney(row.idr, previous.cable.breakdown.dropM, dropM) };
+    }
+    if (row.item.startsWith('ODP') && typeof measured.odpCount === 'number') {
+      return { ...row, qty: `${next.equipment.odp.count} unit`, idr: scaleMoney(row.idr, previous.equipment.odp.count, next.equipment.odp.count) };
+    }
+    if (row.item.startsWith('ODC') && typeof measured.odcCount === 'number') {
+      return { ...row, qty: `${next.equipment.odc.count} unit`, idr: scaleMoney(row.idr, previous.equipment.odc.count, next.equipment.odc.count) };
     }
     if (row.item.startsWith('Closure')) {
       return { ...row, qty: `${next.equipment.closure.total} unit`, idr: scaleMoney(row.idr, oldClosure, next.equipment.closure.total) };
@@ -254,5 +457,81 @@ export function reconcileEngineering<T extends EngineeringResult>(
     next.powerBudget.linkMarginDB = Number((GPON_BUDGET_DB - totalLoss).toFixed(2));
     next.powerBudget.isOk = next.powerBudget.linkMarginDB >= 3;
   }
+  syncEngineeringNarrative(next, { feederM, distributionM, dropM });
   return { ok: true, result: next };
+}
+
+function syncEngineeringNarrative(
+  next: EngineeringResult & {
+    topology?: { segments?: Array<{ name?: string; distance?: string }> };
+    installation?: { sequence?: Array<{ tasks?: string[] }> };
+    recommendations?: Array<{ title?: string; detail?: string }>;
+  },
+  lengths: { feederM: number; distributionM: number; dropM: number },
+): void {
+  const { feederM, distributionM, dropM } = lengths;
+  const totalKm = (next.cable.totalM / 1000).toFixed(2);
+  const poles = next.equipment.pole;
+  const margin = next.powerBudget?.linkMarginDB;
+  const loss = next.powerBudget?.totalLossDB;
+  const bep = next.roi?.overallBepMonths;
+  const costMillion = (next.costEstimation.totalProject / 1e6).toFixed(0);
+  for (const segment of next.topology?.segments ?? []) {
+    const name = segment.name ?? '';
+    if (name.includes('Backbone')) segment.distance = `${Math.round(feederM / CABLE_BUFFER)}m (est. jalan)`;
+    else if (name.includes('Feeder') || name.includes('OLT → ODC')) segment.distance = `${feederM}m (inc. buffer 15%)`;
+    else if (name.includes('Distribution') || name.includes('ODC → ODP')) segment.distance = `${distributionM}m total`;
+    else if (name.includes('Drop') || name.includes('ODP → ONT')) segment.distance = `${dropM}m total`;
+  }
+  for (const step of next.installation?.sequence ?? []) {
+    step.tasks = (step.tasks ?? []).map((task) => {
+      if (task.startsWith('Jarak:')) return `Jarak: ${feederM}m`;
+      if (task.startsWith('Tarik kabel distribusi')) return `Tarik kabel distribusi ${distributionM}m`;
+      if (task.startsWith('Pengecekan ') && task.includes('tiang')) {
+        return `Pengecekan ${poles.existing} tiang existing + ${poles.newBuild} tiang baru (total ${poles.total})`;
+      }
+      if (task.startsWith('Pemasangan HDPE')) return `Pemasangan HDPE conduit ${next.equipment.hdpeConduit.meters}m`;
+      return task;
+    });
+  }
+  for (const item of next.recommendations ?? []) {
+    if (typeof item.detail === 'string' && item.title?.startsWith('Kabel:')) {
+      item.detail = item.detail
+        .replace(/Feeder \d+m/, `Feeder ${feederM}m`)
+        .replace(/Distribusi \d+m/, `Distribusi ${distributionM}m`)
+        .replace(/Drop \d+m/, `Drop ${dropM}m`)
+        .replace(/Total dengan buffer 15%: [\d.]+ km/, `Total dengan buffer 15%: ${totalKm} km`);
+    }
+    if (item.title?.includes('Tiang Baru') || item.detail?.includes('tiang dibutuhkan')) {
+      item.title = `${poles.newBuild} Tiang Baru + ${poles.existing} Existing`;
+      if (typeof item.detail === 'string') {
+        item.detail = item.detail
+          .replace(/Total \d+ tiang/, `Total ${poles.total} tiang`)
+          .replace(/Estimasi 75% \(\d+ tiang\)/, `Estimasi 75% (${poles.existing} tiang)`)
+          .replace(/Perlu bangun \d+ tiang baru/, `Perlu bangun ${poles.newBuild} tiang baru`);
+      }
+    }
+    if (item.title?.startsWith('Cadangan Daya') && margin != null) {
+      item.title = item.title.replace(/\([\d.]+ dB\)/, `(${margin.toFixed(1)} dB)`);
+      if (typeof item.detail === 'string') {
+        item.detail = item.detail
+          .replace(/[Mm]argin [\d.]+ dB/, `margin ${margin.toFixed(1)} dB`)
+          .replace(/Total loss [\d.]+ dB/, `Total loss ${(loss ?? 0).toFixed(1)} dB`);
+      }
+    }
+    if (item.title?.startsWith('BEP Overall') && bep != null) {
+      item.title = `BEP Overall ~${bep} Bulan (3-tier ARPU stack)`;
+      if (typeof item.detail === 'string') {
+        item.detail = item.detail
+          .replace(/Total investasi Rp \d+M/, `Total investasi Rp ${costMillion}M`)
+          .replace(/BEP \d+ bulan \([\d.]+ tahun\)/, `BEP ${bep} bulan (${(bep / 12).toFixed(1)} tahun)`);
+      }
+    }
+    if (typeof item.detail === 'string' && item.detail.includes('tiang existing bisa digunakan')) {
+      item.detail = item.detail
+        .replace(/sepanjang \d+m rute/, `sepanjang ${feederM + distributionM}m rute`)
+        .replace(/Estimasi \d+ tiang existing/, `Estimasi ${poles.existing} tiang existing`)
+        .replace(/perlu bangun \d+ tiang baru/, `perlu bangun ${poles.newBuild} tiang baru`);
+    }
+  }
 }
