@@ -313,11 +313,20 @@ export class MapController {
     @Query('lat') lat: string,
     @Query('lon') lon: string,
     @Query('radius') radius?: string,
+    @Query('south') south?: string,
+    @Query('west') west?: string,
+    @Query('north') north?: string,
+    @Query('east') east?: string,
   ) {
+    const box = [south, west, north, east].map((value) => Number(value));
+    const bbox = box.every((n) => Number.isFinite(n))
+      ? { south: box[0], west: box[1], north: box[2], east: box[3] }
+      : undefined;
     return this.mapService.getBuildings(
       parseFloat(lat),
       parseFloat(lon),
       radius ? Math.min(parseInt(radius, 10), 2000) : 500,
+      bbox,
     );
   }
 

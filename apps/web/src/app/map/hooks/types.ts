@@ -62,6 +62,12 @@ export type TopoExportData = {
   odpCapacity?: number; // 8 or 16 — selected/derived port capacity
   /** GIS Issue 4 / JLM Extra C: count of distribution segments that fell back to straight line */
   straightRouteCount?: number;
+  /** ODP-to-homepass road segments that had no OSRM route. */
+  dropFallbackCount?: number;
+  /** Unique road segments from each ODP toward its homepass. */
+  dropCorridor?: [number, number][][];
+  /** Road access point to the actual homepass coordinate. */
+  dropBranches?: [number, number][][];
   /** Locked existing ODPs (from KMZ / manual) that were not regenerated */
   existingOdpCount?: number;
   /** JLM Homepass coverage: served/unserved + reason codes after Kalkulasi AI */

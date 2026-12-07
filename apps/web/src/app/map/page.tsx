@@ -26,6 +26,7 @@ import { MapTourOverlay } from './components/MapTourOverlay';
 import { SearchBar } from './components/SearchBar';
 import { useCommandStore } from '../../store/useCommandStore';
 import { useDesignStore } from '../../store/useDesignStore';
+import { clearEditDirty, hasUnsavedEdits, restoreRememberedBaseline } from './utils/editModeGeometry';
 import {
   extractExistingFromDesignNodes,
   extractExistingFromKmzLayers,
@@ -205,6 +206,7 @@ function GisMapPage() {
   const editMode = useDesignStore((s) => s.editMode);
   const setEditMode = useDesignStore((s) => s.setEditMode);
   const setProjectId = useDesignStore((s) => s.setProjectId);
+  const [editExitPrompt, setEditExitPrompt] = useState(false);
 
   useEffect(() => {
     const q = searchParams.get('projectId')?.trim();
@@ -215,6 +217,10 @@ function GisMapPage() {
 
   const handleSetEditMode = async (next: boolean) => {
     const wasEditing = useDesignStore.getState().editMode;
+    if (!next && wasEditing && hasUnsavedEdits()) {
+      setEditExitPrompt(true);
+      return;
+    }
     if (!next && wasEditing) {
       await useCommandStore.getState().flush({ interaction: 'edit-mode-exit' });
       useCommandStore.getState().clearStacks();
@@ -222,11 +228,31 @@ function GisMapPage() {
     setEditMode(next);
   };
 
+  const finishEditExit = async (action: 'save' | 'discard' | 'continue') => {
+    if (action === 'continue') {
+      setEditExitPrompt(false);
+      return;
+    }
+    const map = mapRef.current;
+    if (action === 'discard' && map) {
+      restoreRememberedBaseline((id, data) => {
+        const source = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
+        source?.setData(data as Parameters<maplibregl.GeoJSONSource['setData']>[0]);
+      });
+    }
+    if (action === 'save') clearEditDirty();
+    setEditExitPrompt(false);
+    await useCommandStore.getState().flush({ interaction: 'edit-mode-exit' });
+    useCommandStore.getState().clearStacks();
+    setEditMode(false);
+  };
+
   // Extra A: keep MANUAL design nodes visible during calc pick / when leaving edit mode
   useDesignModeMarkers({
     mapRef,
     editMode,
     forceShowMarkers: !editMode && Object.keys(designNodes).length > 0,
+    topologyRendered,
     poleSpacing,
   });
   useDesignModeSync({ mapRef, editMode });
@@ -297,6 +323,21 @@ function GisMapPage() {
       {/* GIS Issue 1: panduan onboarding untuk user baru */}
       <MapTourOverlay />
 
+      {editExitPrompt && (
+        <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(15,23,42,0.35)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ width: 380, background: '#fff', borderRadius: 12, padding: 18, boxShadow: '0 12px 40px rgba(0,0,0,0.2)' }}>
+            <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 8 }}>Perubahan belum disimpan</div>
+            <div style={{ fontSize: 13, color: '#374151', marginBottom: 16 }}>
+              Simpan Perubahan menyimpan posisi dan kabel terakhir. Buang Perubahan mengembalikan draft tersimpan terakhir, bukan jaringan AI semula bila draft sudah disimpan.
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" onClick={() => { void finishEditExit('save'); }} style={{ background: '#1D4ED8', color: '#fff', border: 0, borderRadius: 8, padding: '8px 12px', fontWeight: 700 }}>Simpan Perubahan</button>
+              <button type="button" onClick={() => { void finishEditExit('discard'); }} style={{ background: '#fff', color: '#991B1B', border: '1px solid #FECACA', borderRadius: 8, padding: '8px 12px', fontWeight: 700 }}>Buang Perubahan</button>
+              <button type="button" onClick={() => { void finishEditExit('continue'); }} style={{ background: '#fff', color: '#111827', border: '1px solid #E5E7EB', borderRadius: 8, padding: '8px 12px', fontWeight: 700 }}>Lanjut Mengedit</button>
+            </div>
+          </div>
+        </div>
+      )}
       <MapOverlays
         topologyRendered={topologyRendered}
         calcResult={calcResult}

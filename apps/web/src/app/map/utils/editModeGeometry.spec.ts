@@ -1,4 +1,4 @@
-import { captureSourceData, readGeoJsonSourceData, restoreSourceData, shouldRestoreSource } from './editModeGeometry';
+import { captureSourceData, readGeoJsonSourceData, restoreSourceData, shouldRestoreOnEditExit, shouldRestoreSource } from './editModeGeometry';
 
 describe('edit mode geometry', () => {
   it('copies AI source data so a later mutation does not change the snapshot', () => {
@@ -48,6 +48,14 @@ describe('edit mode geometry', () => {
       features: [1],
     });
     expect(readGeoJsonSourceData({ type: 'vector' })).toBeNull();
+  });
+
+  it('keeps equipment and drop edits when Edit Mode turns off', () => {
+    expect(shouldRestoreOnEditExit('topo-homepass')).toBe(true);
+    expect(shouldRestoreOnEditExit('topo-odp')).toBe(false);
+    expect(shouldRestoreOnEditExit('topo-drop')).toBe(false);
+    expect(shouldRestoreOnEditExit('topo-feeder')).toBe(false);
+    expect(shouldRestoreOnEditExit('topo-closure')).toBe(false);
   });
 
   it('does not restore over a source object created by a later calculation', () => {

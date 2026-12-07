@@ -898,6 +898,12 @@ export function CalcPanel(props: CalcPanelProps) {
                           (OSRM gagal) — tinjau ulang di peta (garis putus-putus).
                         </div>
                       )}
+                      {(topoExportData?.dropFallbackCount ?? 0) > 0 && (
+                        <div style={{ fontSize: 11, color: '#B45309', marginTop: 6, lineHeight: 1.4 }}>
+                          {topoExportData!.dropFallbackCount} homepass tidak mendapat rute jalan.
+                          Garis oranye putus-putus bukan jalur tervalidasi.
+                        </div>
+                      )}
                       {(topoExportData?.existingOdpCount ?? 0) > 0 && (
                         <div style={{ fontSize: 11, color: '#166534', marginTop: 4 }}>
                           {topoExportData!.existingOdpCount} ODP existing dikunci dari KMZ / desain

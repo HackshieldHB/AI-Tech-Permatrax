@@ -131,7 +131,7 @@ const featureCollectionSchema = z
           });
           return;
         }
-        if (!['FEEDER', 'DISTRIBUTION'].includes(t)) {
+        if (!['FEEDER', 'DISTRIBUTION', 'DROP_CORRIDOR', 'DROP_BRANCH'].includes(t)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             message: `Invalid edge type: ${t}`,

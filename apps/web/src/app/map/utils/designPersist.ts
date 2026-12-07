@@ -47,6 +47,7 @@ export function appendManualDesignFeatures(
   );
 
   for (const node of Object.values(nodes)) {
+    if (!['OLT', 'ODC', 'ODP'].includes(node.type.toUpperCase())) continue;
     const coords = node.coordinates;
     const already = nodePoints.some((feature) => {
       const existing = (feature.geometry as { coordinates?: [number, number] }).coordinates;
@@ -71,22 +72,31 @@ export function appendManualDesignFeatures(
 
   for (const edge of Object.values(edges)) {
     if (edge.coordinates.length < 2) continue;
+    const edgeType = edge.type.toUpperCase() === 'DROP' ? 'DROP_BRANCH' : edge.type.toUpperCase();
+    if (!['FEEDER', 'DISTRIBUTION', 'DROP_CORRIDOR', 'DROP_BRANCH'].includes(edgeType)) continue;
+    if (!edge.fromRef || !edge.toRef) continue;
     const already = edgeLines.some((feature) => {
       const existing = (feature.geometry as { coordinates?: [number, number][] }).coordinates ?? [];
-      const sameType = String(feature.properties?.type || '').toUpperCase() === edge.type.toUpperCase();
+      const sameType = String(feature.properties?.type || '').toUpperCase() === edgeType;
       return sameType && sameEnds(existing, edge.coordinates);
     });
     if (already) continue;
+    let lengthM = 0;
+    for (let i = 1; i < edge.coordinates.length; i++) {
+      lengthM += haversineMeters(edge.coordinates[i - 1][1], edge.coordinates[i - 1][0], edge.coordinates[i][1], edge.coordinates[i][0]);
+    }
     const feature: Feature = {
       type: 'Feature',
       geometry: { type: 'LineString', coordinates: edge.coordinates },
       properties: {
         ...(edge.properties ?? {}),
         kind: 'edge',
-        type: edge.type,
+        type: edgeType,
         refId: edge.refId,
         fromRef: edge.fromRef,
         toRef: edge.toRef,
+        length_m: Math.round(lengthM),
+        route_source: 'manual',
         origin: edge.origin ?? 'MANUAL',
       },
     };

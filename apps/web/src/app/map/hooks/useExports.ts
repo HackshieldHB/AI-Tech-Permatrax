@@ -139,9 +139,9 @@ export async function exportKmz(
         <description>${escapeKml(desc)}</description>
         <Point><coordinates>${hp.lng},${hp.lat},0</coordinates></Point></Placemark>\n`; // FIX
 
-      // GIS Issue 3: kabel drop (ODP → rumah pelanggan) ikut di-export ke
-      // Google Earth agar jelas HP mana tersambung ke ODP mana
-      if (covered && hp.odpIndex != null && topologyData.odpPositions?.[hp.odpIndex - 1]) {
+      // Older designs stored only the logical ODP-to-homepass line.
+      const hasRoadDrop = (topologyData.dropCorridor?.length ?? 0) > 0 || (topologyData.dropBranches?.length ?? 0) > 0;
+      if (!hasRoadDrop && covered && hp.odpIndex != null && topologyData.odpPositions?.[hp.odpIndex - 1]) {
         const odpPos = topologyData.odpPositions[hp.odpIndex - 1];
         const dropLine = sanitizeLine([odpPos, [hp.lng, hp.lat]]);
         if (dropLine) {
@@ -151,6 +151,19 @@ export async function exportKmz(
       }
     }); // FIX
   } // FIX
+
+  (topologyData.dropCorridor ?? []).forEach((line, i) => {
+    const dropLine = sanitizeLine(line);
+    if (!dropLine) return;
+    kmlBody += `<Placemark><name>Jalur drop bersama ${i + 1}</name><styleUrl>#dropwire</styleUrl>
+      <LineString><tessellate>1</tessellate><coordinates>${kmlLine(dropLine)}</coordinates></LineString></Placemark>\n`;
+  });
+  (topologyData.dropBranches ?? []).forEach((line, i) => {
+    const dropLine = sanitizeLine(line);
+    if (!dropLine) return;
+    kmlBody += `<Placemark><name>Cabang Homepass ${i + 1}</name><styleUrl>#dropwire</styleUrl>
+      <LineString><tessellate>1</tessellate><coordinates>${kmlLine(dropLine)}</coordinates></LineString></Placemark>\n`;
+  });
 
   const kmlFooter = '</Document></kml>'; // FIX
   const kmlContent = kmlHeader + kmlBody + kmlFooter; // FIX

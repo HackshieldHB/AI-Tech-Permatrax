@@ -4,7 +4,9 @@ import { useMemo } from 'react';
 import type { MutableRefObject } from 'react';
 import maplibregl from 'maplibre-gl';
 
+import { useDesignStore } from '../../../store/useDesignStore';
 import type { ClusterPin, GisLayer, TopoExportData } from '../hooks/types';
+import { distinctLngLats } from '../utils/ftthGeometry';
 import {
   classifyNetworkObject,
   NETWORK_OBJECT_COLORS,
@@ -41,30 +43,46 @@ export function LegendPanel(props: LegendPanelProps) {
   void mapRef;
 
   // JLM Issue 5: object counts for ACTIVE (visible) layers + rendered topology only
+  const designNodes = useDesignStore((state) => state.nodes);
   const objectCounts = useMemo(() => {
     const counts: Record<ObjType, number> = { OLT: 0, ODC: 0, ODP: 0, Closure: 0, Homepass: 0, Kabel: 0 };
+    const equipment: Record<'OLT' | 'ODC' | 'ODP', Array<[number, number]>> = { OLT: [], ODC: [], ODP: [] };
     layers
       .filter((l) => l.isVisible && l.geoJson?.features)
       .forEach((l) => {
         l.geoJson.features.forEach((f) => {
+          const geometry = f.geometry as { type?: string; coordinates?: number[] } | null;
           const t = classifyNetworkObject(
             f.properties as Record<string, unknown> | null,
-            (f.geometry as { type?: string } | null)?.type,
+            geometry?.type,
           );
-          if (t) counts[t] += 1;
+          if (!t) return;
+          if ((t === 'OLT' || t === 'ODC' || t === 'ODP') && geometry?.type === 'Point' && Array.isArray(geometry.coordinates)) {
+            equipment[t].push([Number(geometry.coordinates[0]), Number(geometry.coordinates[1])]);
+            return;
+          }
+          counts[t] += 1;
         });
       });
     if (topologyRendered && topoExportData) {
-      if (topoExportData.backbone) counts.OLT += 1;
-      if (topoExportData.odcPoint) counts.ODC += 1;
-      counts.ODP += topoExportData.odpPositions?.length ?? 0;
+      if (topoExportData.backbone) equipment.OLT.unshift(topoExportData.backbone);
+      if (topoExportData.odcPoint) equipment.ODC.unshift(topoExportData.odcPoint);
+      for (const point of topoExportData.odpPositions ?? []) equipment.ODP.push(point);
       counts.Homepass += topoExportData.homepassPoints?.length ?? 0;
       counts.Closure += topoExportData.closurePoints?.length ?? 0;
       if (topoExportData.feederCoords?.length) counts.Kabel += 1;
       counts.Kabel += topoExportData.distRoutes?.length ?? 0;
     }
+    for (const node of Object.values(designNodes)) {
+      if (node.type === 'OLT' || node.type === 'ODC' || node.type === 'ODP') {
+        equipment[node.type].push(node.coordinates);
+      }
+    }
+    counts.OLT += distinctLngLats(equipment.OLT).length;
+    counts.ODC += distinctLngLats(equipment.ODC).length;
+    counts.ODP += distinctLngLats(equipment.ODP).length;
     return counts;
-  }, [layers, topologyRendered, topoExportData]);
+  }, [designNodes, layers, topologyRendered, topoExportData]);
 
   const poleCount = topologyRendered ? (topoExportData?.polePoints?.length ?? 0) : 0;
   const hasObjects = Object.values(objectCounts).some((n) => n > 0) || poleCount > 0;
@@ -329,8 +347,10 @@ export function LegendPanel(props: LegendPanelProps) {
                       { color: '#2563EB', size: 3, label: 'Kabel Feeder', type: 'line' as const }, // FIX
                       { color: '#7C3AED', size: 11, label: 'ODC (Kabinet)', type: 'circle' as const }, // FIX
                       { color: '#00D4B4', size: 2, label: 'Kabel Distribusi', type: 'line' as const }, // FIX
-                      { color: '#16A34A', size: 8, label: 'ODP (Splitter)', type: 'circle' as const }, // FIX
-                      { color: '#86EFAC', size: 1, label: 'Kabel Drop', type: 'line' as const }, // FIX
+                      { color: '#0F766E', size: 8, label: 'ODP (warna sama dengan kabel drop)', type: 'circle' as const },
+                      { color: '#0F766E', size: 4, label: 'Kabel drop di jalan (warna per ODP)', type: 'line' as const },
+                      { color: '#16A34A', size: 2, label: 'Cabang ke rumah (saat homepass diklik)', type: 'line' as const },
+                      { color: '#F59E0B', size: 2, label: 'Drop tanpa rute jalan', type: 'line' as const },
                       { color: '#22C55E', size: 5, label: 'Homepass', type: 'circle' as const }, // FIX
                       { color: '#F59E0B', size: 5, label: 'Closure', type: 'circle' as const }, // FIX
                       { color: '#9CA3AF', size: 3, label: 'Tiang', type: 'circle' as const }, // FIX

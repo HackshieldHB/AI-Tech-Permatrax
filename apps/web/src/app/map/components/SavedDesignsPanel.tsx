@@ -124,6 +124,8 @@ export function SavedDesignsPanel(props: SavedDesignsPanelProps) {
         feederCoords: lastRenderedGeometry.feederCoords,
         distRoutes: lastRenderedGeometry.distRoutes,
         existingOdpCount: lastRenderedGeometry.existingOdpCount,
+        dropCorridor: lastRenderedGeometry.dropCorridor,
+        dropBranches: lastRenderedGeometry.dropBranches,
       },
     };
   };
@@ -148,49 +150,49 @@ export function SavedDesignsPanel(props: SavedDesignsPanelProps) {
   const runSave = async (pid: string) => {
     const trimmed = pid.trim();
     setProjectIdStore(trimmed);
+    try {
+      if (hasPending) {
+        await useCommandStore.getState().flush({ interaction: 'toolbar-save' });
+        if (trimmed) await refetchDesignList(trimmed);
+        return;
+      }
 
-    if (hasPending) {
-      await useCommandStore.getState().flush({ interaction: 'toolbar-save' });
-      if (trimmed) await refetchDesignList(trimmed);
-      return;
-    }
+      if (calcReady) {
+        await persistCalcAndDesign(trimmed);
+        return;
+      }
 
-    if (calcReady) {
-      await persistCalcAndDesign(trimmed);
-      return;
-    }
+      if (designId) {
+        const state = useDesignStore.getState();
+        await apiPatch(`/design/${designId}`, {
+          sketchTopology: state.sketchTopology,
+        });
+        if (trimmed) await refetchDesignList(trimmed);
+        toast.success('Desain berhasil disimpan');
+        useDesignStore.setState({ designId: null });
+        return;
+      }
 
-    if (designId) {
-      const state = useDesignStore.getState();
-      await apiPatch(`/design/${designId}`, {
-        sketchTopology: state.sketchTopology,
-      });
-      if (trimmed) await refetchDesignList(trimmed);
-      toast.success('Desain berhasil disimpan');
-      // FIX: Clear designId after save so next Simpan creates a NEW record
-      useDesignStore.setState({ designId: null });
-      return;
-    }
-
-    // GIS Issue 6: simpan sketch-only draft (belum ada kalkulasi) — dibuat
-    // sebagai design kosong lalu sketch dilekatkan; tidak memaksa kalkulasi.
-    if (hasSketch) {
-      const state = useDesignStore.getState();
-      const created = await apiPost<{ id: string }>('/design', {
-        projectId: trimmed,
-        // stub penanda sketch-only (backbone/target [0,0] = belum dikalkulasi)
-        calcInputs: {
-          areaType: 'URBAN',
-          areaRadiusMeters: 0,
-          backbonePoint: [0, 0],
-          targetPoint: [0, 0],
-        },
-        baseTopology: { sketchOnly: true },
-        geometry: { type: 'FeatureCollection', features: [] },
-      });
-      await apiPatch(`/design/${created.id}`, { sketchTopology: state.sketchTopology });
-      if (trimmed) await refetchDesignList(trimmed);
-      toast.success('Sketch tersimpan sebagai draft (tanpa kalkulasi)');
+      if (hasSketch) {
+        const state = useDesignStore.getState();
+        const created = await apiPost<{ id: string }>('/design', {
+          projectId: trimmed,
+          calcInputs: {
+            areaType: 'URBAN',
+            areaRadiusMeters: 0,
+            backbonePoint: [0, 0],
+            targetPoint: [0, 0],
+          },
+          baseTopology: { sketchOnly: true },
+          geometry: { type: 'FeatureCollection', features: [] },
+          sketchTopology: state.sketchTopology,
+        });
+        if (trimmed) await refetchDesignList(trimmed);
+        toast.success('Sketch tersimpan sebagai draft (tanpa kalkulasi)');
+        void created;
+      }
+    } catch {
+      // The API helper already shows a readable error. Keep the working design.
     }
   };
 

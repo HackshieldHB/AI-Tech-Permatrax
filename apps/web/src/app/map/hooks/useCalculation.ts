@@ -14,7 +14,7 @@ import {
   snapToNearest,
 } from '../utils/existingInfra';
 import { collectManualRoutes, planSketchCalculation } from '../utils/sketchCalc';
-import { measureCableGeometry, reconcileEngineering } from '../utils/ftthGeometry';
+import { measureCableGeometry, reconcileEngineering, sketchLinesOfType } from '../utils/ftthGeometry';
 import { readGeoJsonSourceData } from '../utils/editModeGeometry';
 import type { ManualRoutes } from '../utils/sketchCalc';
 
@@ -424,6 +424,7 @@ export function useCalculation(args: {
       const pickingCalc = calcMode === 'backbone' || calcMode === 'target';
 
       if (editMode && !pickingCalc) {
+        if (useDesignStore.getState().sketchMode) return;
         if (activeTool && activeTool.startsWith('add-')) {
           if (activeTool.startsWith('add-edge-') && useDesignStore.getState().drawingEdgeStartRef !== null) {
             const state = useDesignStore.getState();
@@ -606,6 +607,10 @@ export function useCalculation(args: {
           manualRoutesFromDesign(),
         ); // FIX
         if (rendered) {
+          backboneMarkerRef.current?.remove();
+          backboneMarkerRef.current = null;
+          targetMarkerRef.current?.remove();
+          targetMarkerRef.current = null;
           const withHomepass = { ...mergedResult, homepassPoints: rendered.homepassPoints };
           setCalcResult(withHomepass);
           useDesignStore.getState().setCalcData({
@@ -716,6 +721,12 @@ export function useCalculation(args: {
         usePolygon ? polygonPoints : null,
         plan.routes,
       );
+      if (rendered) {
+        backboneMarkerRef.current?.remove();
+        backboneMarkerRef.current = null;
+        targetMarkerRef.current?.remove();
+        targetMarkerRef.current = null;
+      }
       const withHomepass = rendered
         ? { ...mergedResult, homepassPoints: rendered.homepassPoints }
         : mergedResult;
@@ -773,15 +784,42 @@ export function useCalculation(args: {
       return line.length >= 2 ? [line] : [];
     });
     const edges = Object.values(useDesignStore.getState().edges);
+    const sketchFeatures = useDesignStore.getState().sketchTopology?.features ?? [];
+    const lineOf = (data: unknown): [number, number][][] => {
+      const record = data as { features?: Array<{ geometry?: { type?: string; coordinates?: number[][] } }> } | null;
+      return (record?.features ?? []).flatMap((feature) => {
+        if (feature.geometry?.type !== 'LineString' || !Array.isArray(feature.geometry.coordinates)) return [];
+        const line = feature.geometry.coordinates.filter((point) => point.length >= 2).map((point) => [point[0], point[1]] as [number, number]);
+        return line.length >= 2 ? [line] : [];
+      });
+    };
+    const dropSource = map ? readGeoJsonSourceData(map.getSource('topo-drop')) : null;
+    const sketchDrop = sketchLinesOfType(sketchFeatures, 'DROP');
+    const dropLines = dropSource != null || sketchDrop.length > 0
+      ? [...lineOf(dropSource), ...sketchDrop]
+      : undefined;
+    const pointCount = (data: unknown): number | undefined => {
+      const record = data as { type?: string; features?: unknown[]; geometry?: { type?: string } } | null;
+      if (!record) return undefined;
+      if (record.type === 'Feature' && record.geometry?.type === 'Point') return 1;
+      return Array.isArray(record.features) ? record.features.length : undefined;
+    };
     const measured = measureCableGeometry({
       feeder,
       distribution,
       designFeeders: edges.filter((edge) => edge.type === 'FEEDER').map((edge) => edge.coordinates),
       designDistribution: edges.filter((edge) => edge.type === 'DISTRIBUTION').map((edge) => edge.coordinates),
+      sketchFeeders: sketchLinesOfType(sketchFeatures, 'FEEDER'),
+      sketchDistribution: sketchLinesOfType(sketchFeatures, 'DISTRIBUTION'),
+      dropLines,
     });
     setCalculating(true);
     try {
-      const reconciled = reconcileEngineering(calcResult, measured);
+      const reconciled = reconcileEngineering(calcResult, {
+        ...measured,
+        odpCount: pointCount(map ? readGeoJsonSourceData(map.getSource('topo-odp')) : null),
+        odcCount: pointCount(map ? readGeoJsonSourceData(map.getSource('topo-odc')) : null),
+      });
       if (reconciled.ok === false) throw new Error(reconciled.error);
       setCalcResult(reconciled.result);
       setCalcStale(false);

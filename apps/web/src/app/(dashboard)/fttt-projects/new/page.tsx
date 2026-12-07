@@ -7,29 +7,31 @@ import { ArrowLeft, Upload, FileText } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch } from '../../../../lib/auth';
 import { useAuthStore } from '../../../../store/authStore';
-import { FTTT_COMPANY_LABELS, FTTT_DOC_TYPE_LABELS } from '../../../../types/api.types';
-
-type FtttCompany = 'TELKOM_INFRA' | 'IFORTE' | 'PST';
-type FtttDocType  = 'PO_CONTRACT' | 'SITELIST' | 'BOQ_TOS';
+import { FTTT_COMPANY_LABELS, FTTT_DOC_TYPE_LABELS, type FtttCompany, type FtttDocType } from '../../../../types/api.types';
 
 // Which trigger doc type belongs to which company
 const COMPANY_DOC_TYPES: Record<FtttCompany, FtttDocType> = {
   TELKOM_INFRA: 'PO_CONTRACT',
   IFORTE:       'SITELIST',
   PST:          'BOQ_TOS',
+  JIP:          'TRIGGERING',
 };
 
 const COMPANY_DOC_HINTS: Record<FtttCompany, string> = {
   TELKOM_INFRA: 'Unggah file PO / Contract dalam format PDF',
   IFORTE:       'Unggah file Sitelist dalam format Excel (.xlsx / .xls)',
   PST:          'Unggah file BOQ & TOS dalam format Excel (.xlsx / .xls)',
+  JIP:          'Unggah dokumen triggering JIP dalam format PDF atau Excel (.xlsx / .xls)',
 };
 
 const COMPANY_DOC_ACCEPT: Record<FtttCompany, string> = {
   TELKOM_INFRA: '.pdf',
   IFORTE:       '.xlsx,.xls',
   PST:          '.xlsx,.xls',
+  JIP:          '.pdf,.xlsx,.xls',
 };
+
+const COMPANY_OPTIONS: FtttCompany[] = ['TELKOM_INFRA', 'IFORTE', 'PST', 'JIP'];
 
 export default function NewFtttProjectPage() {
   const router = useRouter();
@@ -140,7 +142,7 @@ export default function NewFtttProjectPage() {
             Perusahaan Klien <span style={{ color: '#CF222E' }}>*</span>
           </p>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {(['TELKOM_INFRA', 'IFORTE', 'PST'] as FtttCompany[]).map((c) => (
+            {COMPANY_OPTIONS.map((c) => (
               <label
                 key={c}
                 style={{

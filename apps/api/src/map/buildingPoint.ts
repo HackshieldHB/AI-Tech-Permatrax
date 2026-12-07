@@ -30,9 +30,42 @@ function inFootprint(outer: LngLat[], holes: LngLat[][], lng: number, lat: numbe
   return !holes.some((hole) => ringContains(hole, lng, lat));
 }
 
+function distanceToSegment(lng: number, lat: number, a: LngLat, b: LngLat): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return Math.hypot(lng - a[0], lat - a[1]);
+  const t = Math.max(0, Math.min(1, ((lng - a[0]) * dx + (lat - a[1]) * dy) / len2));
+  return Math.hypot(lng - (a[0] + t * dx), lat - (a[1] + t * dy));
+}
+
+function distanceToRing(ring: LngLat[], lng: number, lat: number): number {
+  let min = Infinity;
+  for (let i = 0; i < ring.length; i++) {
+    min = Math.min(min, distanceToSegment(lng, lat, ring[i], ring[(i + 1) % ring.length]));
+  }
+  return min;
+}
+
+function areaCentroid(ring: LngLat[]): LngLat | null {
+  let twiceArea = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const [x1, y1] = ring[i];
+    const [x2, y2] = ring[(i + 1) % ring.length];
+    const cross = x1 * y2 - x2 * y1;
+    twiceArea += cross;
+    cx += (x1 + x2) * cross;
+    cy += (y1 + y2) * cross;
+  }
+  if (Math.abs(twiceArea) < 1e-18) return null;
+  return [cx / (3 * twiceArea), cy / (3 * twiceArea)];
+}
+
 /**
- * A coordinate that lies in the footprint. The Overpass center is used only when
- * it is already inside. A center in a courtyard or on the road is not returned.
+ * The middle of the roof. The area center is used when it lies on the roof.
+ * A courtyard center is rejected, and the deepest roof point is used instead.
  */
 export function interiorBuildingPoint(ring: LngLat[], hint?: LngLat, holes: LngLat[][] = []): LngLat | null {
   const open = openRing(ring).filter((point) => Number.isFinite(point[0]) && Number.isFinite(point[1]));
@@ -41,29 +74,44 @@ export function interiorBuildingPoint(ring: LngLat[], hint?: LngLat, holes: LngL
     .filter((hole) => hole.length >= 3);
   if (open.length < 3) return null;
   const contains = (lng: number, lat: number) => inFootprint(open, openHoles, lng, lat);
-  if (hint && contains(hint[0], hint[1])) return [hint[0], hint[1]];
-  let sx = 0;
-  let sy = 0;
+  const centroid = areaCentroid(open);
+  if (centroid && contains(centroid[0], centroid[1])) return centroid;
+
+  const clearance = (lng: number, lat: number) => {
+    if (!contains(lng, lat)) return -1;
+    let min = distanceToRing(open, lng, lat);
+    for (const hole of openHoles) min = Math.min(min, distanceToRing(hole, lng, lat));
+    return min;
+  };
+  let best: LngLat | null = null;
+  let bestClear = 0;
+  const consider = (point: LngLat | undefined) => {
+    if (!point || !Number.isFinite(point[0]) || !Number.isFinite(point[1])) return;
+    const score = clearance(point[0], point[1]);
+    if (score > bestClear) {
+      bestClear = score;
+      best = [point[0], point[1]];
+    }
+  };
+  consider(hint);
+  let minLng = Infinity;
+  let minLat = Infinity;
+  let maxLng = -Infinity;
+  let maxLat = -Infinity;
   for (const [lng, lat] of open) {
-    sx += lng;
-    sy += lat;
+    minLng = Math.min(minLng, lng);
+    minLat = Math.min(minLat, lat);
+    maxLng = Math.max(maxLng, lng);
+    maxLat = Math.max(maxLat, lat);
   }
-  const average: LngLat = [sx / open.length, sy / open.length];
-  if (contains(average[0], average[1])) return average;
-  for (let i = 0; i < open.length; i++) {
-    const a = open[i];
-    const b = open[(i + 1) % open.length];
-    const c = open[(i + 2) % open.length];
-    const point: LngLat = [(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3];
-    if (contains(point[0], point[1])) return point;
+  const steps = 12;
+  for (let x = 0; x <= steps; x++) {
+    for (let y = 0; y <= steps; y++) {
+      consider([
+        minLng + ((maxLng - minLng) * x) / steps,
+        minLat + ((maxLat - minLat) * y) / steps,
+      ]);
+    }
   }
-  for (let i = 0; i < open.length; i++) {
-    const a = open[i];
-    const b = open[(i + 1) % open.length];
-    const midLng = (a[0] + b[0]) / 2;
-    const midLat = (a[1] + b[1]) / 2;
-    const point: LngLat = [midLng + (average[0] - midLng) * 0.2, midLat + (average[1] - midLat) * 0.2];
-    if (contains(point[0], point[1])) return point;
-  }
-  return null;
+  return best;
 }

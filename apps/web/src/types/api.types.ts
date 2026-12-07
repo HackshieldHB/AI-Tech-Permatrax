@@ -1005,7 +1005,7 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
 
 // ─── FTTT Project Flow ────────────────────────────────────────────────────────
 
-export type FtttCompany = 'TELKOM_INFRA' | 'IFORTE' | 'PST';
+export type FtttCompany = 'TELKOM_INFRA' | 'IFORTE' | 'PST' | 'JIP';
 export type FtttPhase =
   | 'INITIATION' | 'SITE_INITIATION' | 'SURVEY' | 'PREPARATION' | 'PROCUREMENT'
   | 'IMPLEMENTATION' | 'DOCUMENTATION' | 'RECONCILIATION' | 'CLOSING';
@@ -1015,7 +1015,7 @@ export type FtttRequestStatus = 'PENDING_REVIEW' | 'ACCEPTED' | 'DECLINED';
 export type FtttRequestPriority = 'HIGH' | 'MEDIUM' | 'LOW';
 export type FtttPhaseStatus = 'LOCKED' | 'ACTIVE' | 'COMPLETED' | 'SKIPPED';
 export type FtttProjectStatus = 'ACTIVE' | 'COMPLETED' | 'ON_HOLD' | 'CANCELLED' | 'CLOSED';
-export type FtttDocType = 'PO_CONTRACT' | 'SITELIST' | 'BOQ_TOS';
+export type FtttDocType = 'PO_CONTRACT' | 'SITELIST' | 'BOQ_TOS' | 'TRIGGERING';
 export type FtttApprovalStatus = 'PENDING_PM' | 'PENDING_ADMIN' | 'APPROVED' | 'REJECTED';
 export type FtttSanggahStatus = 'SUBMITTED' | 'ACCEPTED' | 'REJECTED';
 export type FtttJaminanType = 'JAMINAN_UANG_MUKA' | 'JAMINAN_PELAKSANAAN';
@@ -1125,6 +1125,7 @@ export const FTTT_COMPANY_LABELS: Record<FtttCompany, string> = {
   TELKOM_INFRA: 'Telkom Infra',
   IFORTE:       'iForte',
   PST:          'PST',
+  JIP:          'JIP',
 };
 
 export const FTTT_PHASE_LABELS: Record<FtttPhase, string> = {
@@ -1143,6 +1144,7 @@ export const FTTT_DOC_TYPE_LABELS: Record<FtttDocType, string> = {
   PO_CONTRACT: 'PO / Contract (PDF)',
   SITELIST:    'Sitelist (Excel)',
   BOQ_TOS:     'BOQ & TOS (Excel)',
+  TRIGGERING:  'Dokumen Triggering (PDF / Excel)',
 };
 
 export const FTTT_PROJECT_STATUS_LABELS: Record<FtttProjectStatus, { label: string; color: string }> = {

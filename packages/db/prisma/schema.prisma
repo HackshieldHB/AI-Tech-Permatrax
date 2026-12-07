@@ -3102,13 +3102,15 @@ model BudgetTransfer {
 
 // ═══════════════════════════════════════════════════════════════════════════
 // FTTT PROJECT FLOW — Phase-gated lifecycle for Tower Fiber projects
-// 3 companies: Telkom Infra (skips survey), iForte (Sanggah), PST (DRM)
+// Telkom Infra, iForte, PST, and JIP share the FTTT lifecycle.
+// JIP does not inherit another client's document checklist.
 // ═══════════════════════════════════════════════════════════════════════════
 
 enum FtttCompany {
   TELKOM_INFRA
   IFORTE
   PST
+  JIP
 }
 
 enum FtttPhase {
@@ -3166,6 +3168,7 @@ enum FtttDocType {
   PO_CONTRACT
   SITELIST
   BOQ_TOS
+  TRIGGERING
 }
 
 enum FtttSanggahStatus {

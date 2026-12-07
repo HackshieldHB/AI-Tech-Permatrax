@@ -220,7 +220,11 @@ export function DesignModeToolbar() {
 
       {/* ── Sketch Mode Toggle ── */}
       <button 
-        onClick={() => setSketchMode(!sketchMode)}
+        onClick={() => {
+          const next = !sketchMode;
+          if (next) setActiveTool(null);
+          setSketchMode(next);
+        }}
         style={{
           ...btnBase,
           border: sketchMode ? '1px solid #7C3AED' : '1px solid #E5E7EB',
