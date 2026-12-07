@@ -8,6 +8,8 @@ import { API_BASE } from '../../../lib/api';
 import { useAuthStore } from '../../../store/authStore';
 import { useDesignStore } from '../../../store/useDesignStore';
 import { extractHomepassPoints } from '../utils/geojsonMapper';
+import type { ManualRoutes } from '../utils/sketchCalc';
+import { joinRouteToEndpoints, pointInsideBuildingExtent, restoreLockedPrefix, type BuildingExtent } from '../utils/ftthGeometry';
 import {
   assignHomepassToOdps,
   clusterHomepassForOdp,
@@ -34,6 +36,7 @@ export type LastRenderedGeometry = {
   odpPositions: [number, number][];
   feederCoords: [number, number][];
   distRoutes: [number, number][][];
+  existingOdpCount?: number;
 } | null;
 
 // ── Topology layer ids (verbatim from page.tsx) ───────────────────────────────
@@ -186,7 +189,14 @@ async function backendBuildings(
   lon: number, // FIX
   radiusM: number, // FIX
 ): Promise<{
-  buildings: Array<{ lng: number; lat: number; osmId: number; type: string }>;
+  buildings: Array<{
+    lng: number;
+    lat: number;
+    osmId: number;
+    type: string;
+    bounds?: BuildingExtent;
+    placement?: 'footprint' | 'node';
+  }>;
   source: string;
 }> {
   try {
@@ -613,17 +623,24 @@ async function refineOdpCandidate(
   boundary: AreaBoundary,
   buildings: HpPoint[],
   existing: [number, number][],
-  opts?: { minSepM?: number; buildingClearanceM?: number; skipBuildingClearance?: boolean },
+  opts?: {
+    minSepM?: number;
+    buildingClearanceM?: number;
+    skipBuildingClearance?: boolean;
+    extents?: BuildingExtent[];
+  },
 ): Promise<[number, number] | null> {
   const minSepM = opts?.minSepM ?? 30;
   const buildingClearanceM = opts?.buildingClearanceM ?? 8;
   const skipBuilding = opts?.skipBuildingClearance === true;
+  const extents = opts?.extents ?? [];
 
   const accept = (p: [number, number]): [number, number] | null => {
     if (!isInsideBoundary(p[0], p[1], boundary)) return null;
     if (
       !skipBuilding &&
-      buildings.some((b) => haversineM(p[1], p[0], b.lat, b.lng) < buildingClearanceM)
+      (buildings.some((b) => haversineM(p[1], p[0], b.lat, b.lng) < buildingClearanceM) ||
+        extents.some((extent) => pointInsideBuildingExtent(p[0], p[1], extent)))
     ) {
       return null;
     }
@@ -672,6 +689,47 @@ function polygonMaxRadiusFromCenter(
   } // FIX
   return maxD > 0 ? maxD : 200; // FIX
 } // FIX
+
+function orientLineFrom(line: [number, number][], origin: [number, number]): [number, number][] {
+  const start = haversineM(line[0][1], line[0][0], origin[1], origin[0]);
+  const end = haversineM(line[line.length - 1][1], line[line.length - 1][0], origin[1], origin[0]);
+  return end < start ? [...line].reverse() : [...line];
+}
+
+function pickManualFeeder(lines: [number, number][][], backbone: [number, number]): [number, number][] {
+  let best = lines[0];
+  let bestD = Infinity;
+  for (const line of lines) {
+    const d = Math.min(
+      haversineM(line[0][1], line[0][0], backbone[1], backbone[0]),
+      haversineM(line[line.length - 1][1], line[line.length - 1][0], backbone[1], backbone[0]),
+    );
+    if (d < bestD) {
+      best = line;
+      bestD = d;
+    }
+  }
+  return orientLineFrom(best, backbone);
+}
+
+function matchManualDistribution(
+  line: [number, number][],
+  from: [number, number],
+  to: [number, number],
+): [number, number][] | null {
+  if (line.length < 2) return null;
+  const close = (a: [number, number], b: [number, number]) =>
+    haversineM(a[1], a[0], b[1], b[0]) <= 40;
+  const start = line[0];
+  const end = line[line.length - 1];
+  const matched = close(start, from) && close(end, to)
+    ? line.map((point) => [point[0], point[1]] as [number, number])
+    : close(start, to) && close(end, from)
+      ? [...line].reverse().map((point) => [point[0], point[1]] as [number, number])
+      : null;
+  if (!matched) return null;
+  return joinRouteToEndpoints(matched, from, to).coordinates;
+}
 
 // FIX: generate synthetic homepass points INSIDE boundary (deterministic seed)
 function syntheticInsideBoundary(
@@ -725,6 +783,7 @@ export function buildDesignGeometry(args: {
   odpPositions: [number, number][];
   feederCoords: [number, number][];
   distRoutes: [number, number][][];
+  existingOdpCount?: number;
 }): FeatureCollection {
   type NodeKind = 'node';
   type EdgeKind = 'edge';
@@ -756,7 +815,12 @@ export function buildDesignGeometry(args: {
     feats.push({
       type: 'Feature',
       geometry: { type: 'Point', coordinates: coords },
-      properties: { kind: 'node' satisfies NodeKind, type: 'ODP', refId: odpRefIds[i] },
+      properties: {
+        kind: 'node' satisfies NodeKind,
+        type: 'ODP',
+        refId: odpRefIds[i],
+        origin: i < (args.existingOdpCount ?? 0) ? 'imported' : 'generated',
+      },
     });
   });
 
@@ -874,12 +938,14 @@ export function useTopologyRender(args: {
       backbone: [number, number], // FIX
       target: [number, number], // FIX
       drawnPolygon?: [number, number][] | null, // FIX: closed user polygon for boundary filter
-    ) => {
+      manualRoutes?: ManualRoutes | null,
+    ): Promise<{ homepassPoints: Array<{ coords: [number, number]; odpIdx: number }> } | void> => {
       const map = mapRef.current; // FIX
       if (!map || !map.isStyleLoaded()) return; // FIX
 
       setRenderingTopology(true); // FIX
-      clearTopology(); // FIX
+      // Keep the previous drawing until a new topology is ready to draw.
+      // A failed recalculation must not blank the manual design first.
 
       // FIX: get API base + token for backend calls
       const apiBase = API_BASE; // FIX: centralized API URL (smart fallback resolves at runtime via window.location)
@@ -921,7 +987,14 @@ export function useTopologyRender(args: {
           osmId: 0,
           type: 'kmz-customer',
         }));
-        let osmBuildingsRaw: Array<{ lng: number; lat: number; osmId: number; type: string }>;
+        let osmBuildingsRaw: Array<{
+          lng: number;
+          lat: number;
+          osmId: number;
+          type: string;
+          bounds?: BuildingExtent;
+          placement?: 'footprint' | 'node';
+        }>;
         let buildingsSource = 'KMZ';
         if (kmzCustomers.length > 0) {
           toast.info(`③ Memakai ${kmzCustomers.length} titik pelanggan dari KMZ...`);
@@ -1053,6 +1126,7 @@ export function useTopologyRender(args: {
         }
 
         const hpPoints: HpPoint[] = osmBuildings.map((b) => ({ lng: b.lng, lat: b.lat }));
+        const buildingExtents = osmBuildings.flatMap((building) => (building.bounds ? [building.bounds] : []));
 
         const odpCount = resolveOdpTargetCount(apiOdpEstimate, hpPoints.length, odpCapacityVal);
         const maxOdpCap = resolveMaxOdpCap(odpCount, hpPoints.length, odpCapacityVal);
@@ -1070,25 +1144,42 @@ export function useTopologyRender(args: {
         // Extra E: keep ODC inside polygon/circle after snap
         odcSnapped = verifyOdpInBoundary(odcSnapped, boundary);
         if (existingOdc) {
-          // Lock existing ODC position (still lightly verified in-boundary)
-          odcSnapped = verifyOdpInBoundary(existingOdc, boundary);
-          toast.info('① Memakai ODC existing dari KMZ / desain manual');
+          odcSnapped = existingOdc;
+          if (!isInsideBoundary(existingOdc[0], existingOdc[1], boundary)) {
+            toast.warning(
+              '① ODC terkunci berada di luar area. Posisinya tidak dipindahkan, dan hasil ini belum memenuhi batas area.',
+            );
+          } else {
+            toast.info('① Memakai ODC existing dari KMZ / desain manual');
+          }
         }
         const [odcLng, odcLat] = odcSnapped; // FIX
         const odcSnappedLng = odcLng; // FIX
         const odcSnappedLat = odcLat; // FIX
 
         // ── STEP ②: Feeder route backbone → ODC ─────────
-        toast.info('② Menghitung jalur feeder (backbone → ODC)...'); // FIX
-        const feederResult = await backendRoute(
-          apiBase, // FIX
-          authToken, // FIX
-          backbone[0], // FIX
-          backbone[1], // FIX
-          odcLng, // FIX
-          odcLat, // FIX
-        ); // FIX
-        const feederCoords = feederResult.coordinates; // FIX
+        let feederCoords: [number, number][];
+        const manualFeeders = (manualRoutes?.feeders ?? []).filter((line) => line.length >= 2);
+        if (manualFeeders.length > 0) {
+          feederCoords = pickManualFeeder(manualFeeders, backbone);
+          toast.info('② Memakai jalur feeder yang sudah digambar. Geometrinya tidak diganti.');
+        } else {
+          toast.info('② Menghitung jalur feeder (backbone → ODC)...'); // FIX
+          const feederResult = await backendRoute(
+            apiBase, // FIX
+            authToken, // FIX
+            backbone[0], // FIX
+            backbone[1], // FIX
+            odcLng, // FIX
+            odcLat, // FIX
+          ); // FIX
+          feederCoords = feederResult.coordinates; // FIX
+        }
+        const feederJoin = joinRouteToEndpoints(feederCoords, backbone, [odcLng, odcLat]);
+        feederCoords = feederJoin.coordinates;
+        if (!feederJoin.startConnected || !feederJoin.endConnected) {
+          toast.warning('Feeder belum menyambung ke OLT atau ODC. Celah itu tidak ditampilkan sebagai sambungan valid.');
+        }
 
         // FIX: place closures along feeder route geometry
         const closurePoints: [number, number][] = []; // FIX
@@ -1113,9 +1204,13 @@ export function useTopologyRender(args: {
         }
 
         // ── STEP ④: ODP placement — existing lock + Homepass-first gap-fill ──
-        const lockedExistingOdps = (existingNetwork?.odp ?? [])
-          .map((p) => verifyOdpInBoundary(p, boundary))
-          .filter((p) => isInsideBoundary(p[0], p[1], boundary));
+        // Fixed KMZ / manual ODPs stay on the coordinates the user supplied.
+        const lockedExistingOdps = (existingNetwork?.odp ?? []).map(
+          (point) => [point[0], point[1]] as [number, number],
+        );
+        const lockedOutside = lockedExistingOdps.filter(
+          (p) => !isInsideBoundary(p[0], p[1], boundary),
+        );
         const gapFillTarget = Math.max(0, odpCount - lockedExistingOdps.length);
         if (lockedExistingOdps.length > 0) {
           toast.info(
@@ -1157,8 +1252,9 @@ export function useTopologyRender(args: {
               {
                 minSepM: MIN_ODP_SEP_M,
                 buildingClearanceM: BUILDING_CLEARANCE_M,
+                extents: buildingExtents,
                 // Homepass-first seeds sit among buildings — don't reject every candidate
-                skipBuildingClearance: true,
+                skipBuildingClearance: false,
               },
             ),
           );
@@ -1199,6 +1295,7 @@ export function useTopologyRender(args: {
                 {
                   minSepM: MIN_ODP_SEP_M,
                   buildingClearanceM: BUILDING_CLEARANCE_M,
+                  extents: buildingExtents,
                   skipBuildingClearance: false,
                 },
               ),
@@ -1289,7 +1386,8 @@ export function useTopologyRender(args: {
             {
               minSepM: MIN_ODP_SEP_M,
               buildingClearanceM: BUILDING_CLEARANCE_M,
-              skipBuildingClearance: true,
+              extents: buildingExtents,
+              skipBuildingClearance: false,
             },
           );
           if (!placed) {
@@ -1309,7 +1407,8 @@ export function useTopologyRender(args: {
               {
                 minSepM: MIN_ODP_SEP_M * 0.75,
                 buildingClearanceM: BUILDING_CLEARANCE_M,
-                skipBuildingClearance: true,
+                extents: buildingExtents,
+                skipBuildingClearance: false,
               },
             );
           }
@@ -1339,6 +1438,25 @@ export function useTopologyRender(args: {
         if (odpAddedForCoverage > 0) {
           toast.info(`④ Ditambah ${odpAddedForCoverage} ODP untuk menutup Homepass belum terlayani`);
         }
+
+        const lockedCount = lockedExistingOdps.length;
+        const generatedOdps = odpPositions.slice(lockedCount);
+        const keptGenerated = generatedOdps.filter((p) => isInsideBoundary(p[0], p[1], boundary));
+        const rejectedOutside = generatedOdps.length - keptGenerated.length;
+        if (rejectedOutside > 0) {
+          odpPositions = [...lockedExistingOdps, ...keptGenerated];
+          ({ assignments: assignedHomepass, odpLoad } = runAssign());
+          toast.warning(
+            `${rejectedOutside} kandidat ODP di luar area ditolak. Lokasi itu tidak ditampilkan sebagai hasil valid.`,
+          );
+        }
+        if (lockedOutside.length > 0) {
+          toast.warning(
+            `${lockedOutside.length} ODP terkunci berada di luar area. Posisinya tidak dipindahkan, dan hasil ini belum memenuhi batas area.`,
+          );
+        }
+
+        odpPositions = restoreLockedPrefix(odpPositions, lockedExistingOdps);
 
         // ── STEP ⑤: Distribution — cascade chain routing (throttled) ──
         toast.info('⑤ Menghitung jalur distribusi (cascade)...'); // FIX
@@ -1387,40 +1505,35 @@ export function useTopologyRender(args: {
             r?.source === 'straight' || (r?.coordinates?.length ?? 0) <= 2,
           );
         }
+        const manualDistributions = (manualRoutes?.distributions ?? []).filter((line) => line.length >= 2);
+        if (manualDistributions.length > 0 && cascadeRoutes.length > 0) {
+          let preserved = 0;
+          distRoutes = distRoutes.map((route, index) => {
+            const [from, to] = cascadeRoutes[index] ?? [];
+            if (!from || !to) return route;
+            const manual = manualDistributions
+              .map((line) => matchManualDistribution(line, from, to))
+              .find((line): line is [number, number][] => line != null);
+            if (!manual) return route;
+            preserved += 1;
+            distRouteIsStraight[index] = false;
+            return manual;
+          });
+          toast.info(
+            preserved > 0
+              ? `⑤ ${preserved} jalur distribusi manual dipertahankan.`
+              : '⑤ Jalur distribusi manual tetap ada dan tidak dipindahkan.',
+          );
+        }
+        distRoutes = distRoutes.map((route, index) => {
+          const pair = cascadeRoutes[index];
+          if (!pair) return route;
+          return joinRouteToEndpoints(route, pair[0], pair[1]).coordinates;
+        });
 
-        // Preserve homepass coordinates carried across recalculations (keep their ODP if valid)
-        const preservedHomepass = Array.isArray(result.homepassPoints) ? result.homepassPoints : [];
-        const homepassKey = (c: [number, number]) => `${c[0]},${c[1]}`;
+        // Homepass markers come only from the buildings or customer points detected
+        // for this calculation. Earlier design points are not added back.
         let validHomepass: HpAssignment[] = [...assignedHomepass];
-        const seenHomepass = new Set(validHomepass.map((h) => homepassKey(h.coords)));
-        preservedHomepass.forEach((hp) => {
-          if (seenHomepass.has(homepassKey(hp.coords))) return; // FIX
-          seenHomepass.add(homepassKey(hp.coords)); // FIX
-          const idx =
-            typeof hp.odpIdx === 'number' && hp.odpIdx >= 0 && hp.odpIdx < odpPositions.length
-              ? hp.odpIdx
-              : -1; // FIX
-          if (idx >= 0) {
-            if (odpLoad[idx] < odpCapacityVal) {
-              odpLoad[idx] += 1; // FIX
-              validHomepass.push({ coords: hp.coords, odpIdx: idx, covered: true }); // FIX
-            } else {
-              validHomepass.push({
-                coords: hp.coords,
-                odpIdx: -1,
-                covered: false,
-                reason: 'CAPACITY',
-              });
-            }
-          } else {
-            validHomepass.push({
-              coords: hp.coords,
-              odpIdx: -1,
-              covered: false,
-              reason: 'NO_ODP',
-            });
-          }
-        }); // FIX
 
         // JLM V3: peer-to-peer expansion for remaining unserved only (no ODP/feeder changes)
         const maxPeerHopM = resolveMaxPeerHopM(COVERAGE_RADIUS_M);
@@ -1458,6 +1571,7 @@ export function useTopologyRender(args: {
         })); // FIX
 
         // ── STEP ⑥: Render all layers ───────────────────
+        clearTopology();
         toast.info('⑥ Merender topologi di peta...'); // FIX
 
         // FIX: safe addSource helper to prevent duplicate errors
@@ -1664,25 +1778,26 @@ export function useTopologyRender(args: {
 
           // FIX: dedupe tiang too close together
           const dedupedTiang: [number, number][] = []; // FIX
+          const manualPoles = manualRoutes?.poles ?? [];
           tiangPoints.forEach((t) => {
+            const onManualPole = manualPoles.some(
+              (existing) => haversineM(t[1], t[0], existing[1], existing[0]) < 8,
+            );
+            if (onManualPole) return;
             const tooClose = dedupedTiang.some(
               (existing) => haversineM(t[1], t[0], existing[1], existing[0]) < 20, // FIX
             ); // FIX
             if (!tooClose) dedupedTiang.push(t); // FIX
           }); // FIX
 
-          // FIX: max 100 tiang markers for performance
-          const tiangSample = dedupedTiang
-            .filter((_, i) => i % Math.max(1, Math.floor(dedupedTiang.length / 100)) === 0) // FIX
-            .slice(0, 100); // FIX
-          polePointsForExport = tiangSample; // JLM Issue B: include poles in export result
+          polePointsForExport = dedupedTiang;
 
-          if (tiangSample.length > 0) {
+          if (dedupedTiang.length > 0) {
             safeAddSource('topo-tiang', {
               type: 'geojson', // FIX
               data: {
                 type: 'FeatureCollection', // FIX
-                features: tiangSample.map(([lng, lat], i) => ({
+                features: dedupedTiang.map(([lng, lat], i) => ({
                   type: 'Feature', // FIX
                   geometry: { type: 'Point', coordinates: [lng, lat] }, // FIX
                   properties: { label: `T-${i + 1}`, index: i + 1 }, // FIX
@@ -1725,12 +1840,29 @@ export function useTopologyRender(args: {
           type: 'geojson', // FIX
           data: {
             type: 'FeatureCollection', // FIX
-            features: validHomepass.map((hp) => ({
-              type: 'Feature', // FIX
-              geometry: { type: 'Point', coordinates: hp.coords }, // FIX
-              // JLM Issue 3B: carry coverage so the map can distinguish Tercover/Tidak Tercover
-              properties: { odpIndex: hp.covered ? hp.odpIdx + 1 : 0, covered: hp.covered ? 1 : 0 }, // FIX
-            })), // FIX
+            features: validHomepass.map((hp) => {
+              const building = osmBuildings.find(
+                (item) => item.lng === hp.coords[0] && item.lat === hp.coords[1],
+              );
+              const placementSource = building?.type === 'synthetic'
+                ? 'Estimasi densitas'
+                : building?.type === 'kmz-customer'
+                  ? 'Impor KMZ'
+                  : building?.placement === 'node'
+                    ? 'Titik bangunan OSM'
+                    : 'Bangunan OSM';
+              return {
+                type: 'Feature' as const, // FIX
+                geometry: { type: 'Point' as const, coordinates: hp.coords }, // FIX
+                properties: {
+                  odpIndex: hp.covered ? hp.odpIdx + 1 : 0,
+                  covered: hp.covered ? 1 : 0,
+                  placementSource,
+                  ...(building?.osmId ? { osmId: building.osmId } : {}),
+                  ...(building?.placement === 'footprint' ? { footprintStatus: 'Di dalam footprint' } : {}),
+                },
+              };
+            }), // FIX
           },
         }); // FIX
 
@@ -1835,6 +1967,7 @@ export function useTopologyRender(args: {
                 // JLM Issue 3A: port utilization (covered homepass served / total ports)
                 portUsage: odpLoad[i] ?? 0, // FIX
                 portCapacity: odpCapacityVal, // FIX
+                origin: i < lockedExistingOdps.length ? 'imported' : 'generated',
               },
             })), // FIX
           },
@@ -1902,9 +2035,13 @@ export function useTopologyRender(args: {
         ) => {
           const onClick = (e: maplibregl.MapLayerMouseEvent) => {
             if (!e.features?.length) return; // FIX
+            const geometry = e.features[0].geometry;
+            const stored = geometry?.type === 'Point'
+              ? new maplibregl.LngLat(geometry.coordinates[0], geometry.coordinates[1])
+              : e.lngLat;
             new maplibregl.Popup({ maxWidth: '220px' }) // FIX
-              .setLngLat(e.lngLat) // FIX
-              .setHTML(htmlFn(e.features[0].properties as Record<string, unknown>, e.lngLat)) // FIX
+              .setLngLat(stored) // FIX
+              .setHTML(htmlFn(e.features[0].properties as Record<string, unknown>, stored)) // FIX
               .addTo(map); // FIX
           }; // FIX
           const onEnter = () => {
@@ -1935,7 +2072,7 @@ export function useTopologyRender(args: {
             `<tr><td style="color:#6B7280;padding:2px 0">Port needed</td>` + // FIX
             `<td style="font-weight:600">${result.equipment.olt.portsNeeded || 0} port</td></tr>` + // FIX
             `<tr><td style="color:#6B7280;padding:2px 0">Koordinat</td>` + // FIX
-            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}</td></tr>` + // FIX
+            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}</td></tr>` + // FIX
             `</table></div>`, // FIX
         ); // FIX
         // FIX: enhanced ODC popup
@@ -1950,7 +2087,7 @@ export function useTopologyRender(args: {
             `<tr><td style="color:#6B7280;padding:2px 0">ODP terhubung</td>` + // FIX
             `<td style="font-weight:600">${result.equipment.odp.count || 0} unit</td></tr>` + // FIX
             `<tr><td style="color:#6B7280;padding:2px 0">Koordinat</td>` + // FIX
-            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}</td></tr>` + // FIX
+            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}</td></tr>` + // FIX
             `</table></div>`, // FIX
         ); // FIX
         // FIX: enhanced ODP popup with full device info
@@ -1964,19 +2101,42 @@ export function useTopologyRender(args: {
             `<td style="font-weight:600">ODP ${p?.capacity}-port</td></tr>` + // FIX
             `<tr><td style="color:#6B7280;padding:2px 0">Splitter</td>` + // FIX
             `<td style="font-weight:600">1:${p?.capacity} passive</td></tr>` + // FIX
+            `<tr><td style="color:#6B7280;padding:2px 0">Asal</td>` + // FIX
+            `<td style="font-weight:600">${p?.origin === 'imported' ? 'Imported' : 'Generated'}</td></tr>` + // FIX
             `<tr><td style="color:#6B7280;padding:2px 0">Koordinat</td>` + // FIX
-            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}</td></tr>` + // FIX
+            `<td style="font-weight:600;font-size:10px">${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}</td></tr>` + // FIX
             `</table></div>`, // FIX
         ); // FIX
-        addClickPopup('topo-ont-circle', (p, ll) => // FIX: Homepass popup
-          `<div style="font-family:sans-serif;padding:4px">` + // FIX
-            `<b style="color:#16A34A">🏠 Homepass</b><br>` + // FIX
-            `<small style="color:#6B7280">` + // FIX
-            `ODP-${p?.odpIndex}` + // FIX
-            `</small><br>` + // FIX
-            `<small>${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}</small>` + // FIX
-            `</div>`, // FIX
-        ); // FIX
+        addClickPopup('topo-ont-circle', (p, ll) => {
+          const covered = Number(p?.covered) === 1 ? 'Terlayani' : 'Belum terlayani';
+          const odp = Number(p?.odpIndex) > 0 ? `ODP-${p?.odpIndex}` : 'Tidak ada';
+          const source = p?.placementSource ? String(p.placementSource) : '';
+          const footprint = p?.footprintStatus ? String(p.footprintStatus) : '';
+          const osmId = p?.osmId ? String(p.osmId) : '';
+          return `<div style="font-family:sans-serif;padding:6px;min-width:180px">` +
+            `<b style="color:#16A34A">Homepass</b>` +
+            `<table style="width:100%;border-collapse:collapse;font-size:11px;margin-top:4px">` +
+            `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Tipe</td><td style="font-weight:600">Homepass</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Latitude</td><td style="font-weight:600">${ll.lat.toFixed(6)}</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Longitude</td><td style="font-weight:600">${ll.lng.toFixed(6)}</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Cakupan</td><td style="font-weight:600">${covered}</td></tr>` +
+            `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">ODP</td><td style="font-weight:600">${odp}</td></tr>` +
+            (source ? `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Sumber</td><td style="font-weight:600">${source}</td></tr>` : '') +
+            (osmId ? `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Bangunan</td><td style="font-weight:600">OSM ${osmId}</td></tr>` : '') +
+            (footprint ? `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Footprint</td><td style="font-weight:600">${footprint}</td></tr>` : '') +
+            `</table></div>`;
+        });
+        if (map.getLayer('topo-tiang-circle')) {
+          addClickPopup('topo-tiang-circle', (p, ll) =>
+            `<div style="font-family:sans-serif;padding:6px;min-width:180px">` +
+              `<b style="color:#4B5563;font-size:13px">${String(p?.label || 'Tiang')}</b>` +
+              `<div style="font-size:11px;color:#374151;margin:4px 0">Pole / Tiang</div>` +
+              `<table style="width:100%;border-collapse:collapse;font-size:11px">` +
+              `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Latitude</td><td style="font-weight:600">${ll.lat.toFixed(6)}</td></tr>` +
+              `<tr><td style="color:#6B7280;padding:2px 8px 2px 0">Longitude</td><td style="font-weight:600">${ll.lng.toFixed(6)}</td></tr>` +
+              `</table></div>`,
+          );
+        }
         if (map.getLayer('topo-closure-circle')) {
           // FIX: enhanced Closure popup
           addClickPopup('topo-closure-circle', (p, ll) => // FIX
@@ -2019,15 +2179,27 @@ export function useTopologyRender(args: {
           odpPositions,
           feederCoords,
           distRoutes,
+          existingOdpCount: lockedExistingOdps.length,
         });
         const existingNote =
           lockedExistingOdps.length > 0 ? ` · ${lockedExistingOdps.length} ODP existing` : '';
         const straightNote =
           straightRouteCount > 0 ? ` · ${straightRouteCount} jalur fallback lurus` : '';
         const coverageToast = formatCoverageToast(coverageReport, odpCapacityVal);
-        const toastMsg = `${coverageToast.message}${existingNote}${straightNote}`;
-        if (coverageToast.ok) toast.success(toastMsg);
+        const placementNote = usedSyntheticHomepass
+          ? ' Titik homepass adalah estimasi densitas, bukan lokasi rumah yang terverifikasi.'
+          : kmzCustomers.length === 0 && osmBuildings.length > 0
+            ? ' Titik homepass mengikuti bangunan OSM, bukan verifikasi lapangan.'
+            : '';
+        const toastMsg = `${coverageToast.message}${existingNote}${straightNote}${placementNote}`;
+        if (coverageToast.ok && !usedSyntheticHomepass) toast.success(toastMsg);
         else toast.warning(toastMsg);
+        return {
+          homepassPoints: homepassExport.map((point) => ({
+            coords: [point.lng, point.lat] as [number, number],
+            odpIdx: point.covered && point.odpIndex != null ? point.odpIndex - 1 : -1,
+          })),
+        };
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Error'; // FIX
         toast.error(`Gagal render topologi: ${msg}`); // FIX
@@ -2224,11 +2396,20 @@ export function useTopologyRender(args: {
           type: 'geojson',
           data: {
             type: 'FeatureCollection',
-            features: odpPositions.map(([lng, lat], i) => ({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: [lng, lat] },
-              properties: { label: `ODP-${i + 1}`, capacity: odpCapacity },
-            })),
+            features: odpFeatures.flatMap((feature, i) => {
+              const coords = (feature.geometry as { coordinates?: [number, number] } | undefined)?.coordinates;
+              if (!coords) return [];
+              const origin = (feature.properties as { origin?: string } | null)?.origin;
+              return [{
+                type: 'Feature' as const,
+                geometry: { type: 'Point' as const, coordinates: coords },
+                properties: {
+                  label: `ODP-${i + 1}`,
+                  capacity: odpCapacity,
+                  origin: origin === 'imported' ? 'imported' : 'generated',
+                },
+              }];
+            }),
           },
         });
         safeAddLayer({
@@ -2338,6 +2519,9 @@ export function useTopologyRender(args: {
           distRoutes,
           odpLoad: storedOdpLoad,
           odpCapacity: storedCapacity,
+          existingOdpCount: odpFeatures.filter(
+            (feature) => (feature.properties as { origin?: string } | null)?.origin === 'imported',
+          ).length,
         });
         setTopologyRendered(true);
         setLastRenderedGeometry({
@@ -2346,6 +2530,9 @@ export function useTopologyRender(args: {
           odpPositions,
           feederCoords: feederCoords ?? [],
           distRoutes,
+          existingOdpCount: odpFeatures.filter(
+            (feature) => (feature.properties as { origin?: string } | null)?.origin === 'imported',
+          ).length,
         });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Error';
@@ -2363,11 +2550,27 @@ export function useTopologyRender(args: {
     await Promise.resolve(undefined);
   }, []);
 
+  const patchRenderedGeometry = useCallback((patch: Partial<NonNullable<LastRenderedGeometry>>) => {
+    setLastRenderedGeometry((prev) => (prev ? { ...prev, ...patch } : prev));
+    setTopoExportData((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        ...(patch.oltCoords ? { backbone: patch.oltCoords } : {}),
+        ...(patch.odcCoords ? { odcPoint: patch.odcCoords } : {}),
+        ...(patch.odpPositions ? { odpPositions: patch.odpPositions } : {}),
+        ...(patch.feederCoords ? { feederCoords: patch.feederCoords } : {}),
+        ...(patch.distRoutes ? { distRoutes: patch.distRoutes } : {}),
+      };
+    });
+  }, []);
+
   return {
     renderingTopology,
     topologyRendered,
     topoExportData,
     lastRenderedGeometry,
+    patchRenderedGeometry,
     topoHandlersRef,
     clearTopology,
     renderTopology,

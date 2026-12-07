@@ -57,6 +57,7 @@ export function BasemapToggle({
 export type MapOverlaysProps = {
   topologyRendered: boolean;
   calcResult: FtthCalcApiResponse | null;
+  calculatedHomepass: number | null;
   loading: boolean;
   calcMode: 'idle' | 'backbone' | 'target' | 'result';
   editMode: boolean;
@@ -69,6 +70,7 @@ export type MapOverlaysProps = {
 export function MapOverlays({
   topologyRendered,
   calcResult,
+  calculatedHomepass,
   loading,
   calcMode,
   editMode,
@@ -131,8 +133,10 @@ export function MapOverlays({
             },
             {
               icon: '🏠', // FIX
-              label: 'Homepass', // FIX
-              value: `${calcResult.homepass.estimated} est.`, // FIX
+              label: calculatedHomepass == null ? 'Homepass estimasi' : 'Homepass terhitung', // FIX
+              value: calculatedHomepass == null
+                ? `${calcResult.homepass.estimated} densitas`
+                : `${calculatedHomepass}`, // FIX
               color: '#22C55E', // FIX
             },
           ].map((item) => (
@@ -153,6 +157,11 @@ export function MapOverlays({
               <span style={{ fontWeight: 700, color: '#111' }}>{item.value}</span>
             </div>
           ))}
+          {calculatedHomepass != null && calculatedHomepass !== calcResult.homepass.estimated && (
+            <div style={{ padding: '6px 12px', fontSize: 10, color: '#6B7280', lineHeight: 1.4 }}>
+              Estimasi densitas area: {calcResult.homepass.estimated}. Bukan jumlah homepass terhitung.
+            </div>
+          )}
           <div style={{ padding: '5px 12px' }}>
             <button
               type="button"
@@ -194,7 +203,16 @@ export function MapOverlays({
           </div>
         </div>
       )}
-      {calcMode !== 'idle' && (
+      {(() => {
+        const hint = calcMode === 'backbone'
+          ? '📡 Klik untuk pilih titik BACKBONE'
+          : calcMode === 'target'
+            ? '🎯 Klik untuk pilih area TARGET'
+            : calcMode === 'result' && !topologyRendered
+              ? '✅ Siap dihitung — klik Hitung Sekarang'
+              : null;
+        if (!hint) return null;
+        return (
         <div
           style={{
             position: 'absolute',
@@ -211,11 +229,10 @@ export function MapOverlays({
             backdropFilter: 'blur(4px)',
           }}
         >
-          {calcMode === 'backbone' && '📡 Klik untuk pilih titik BACKBONE'}
-          {calcMode === 'target' && '🎯 Klik untuk pilih area TARGET'}
-          {calcMode === 'result' && '✅ Siap dihitung — klik Hitung Sekarang'}
+          {hint}
         </div>
-      )}
+        );
+      })()}
     </>
   );
 }

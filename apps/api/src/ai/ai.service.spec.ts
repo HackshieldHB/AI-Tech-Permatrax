@@ -39,15 +39,19 @@ import {
   isResultSetScopedFollowUp,
   isResultSetRetainedFilterQuery,
   splitChainedRankingQuery,
+  isPopulationRetentionOnly,
   isOperationalJudgmentFollowUp,
   isZeroRealizationPopulationQuery,
   isScopeResetQuery,
+  shouldReuseActiveResultSet,
+  isOrdinalReference,
   isAllMatchingPopulationQuery,
   isRealizationPctRankingPhrase,
   isMaterialPctRankingPhrase,
   isJasaPctRankingPhrase,
   isObjectComparisonQuery,
   isActiveObjectAttributeQuery,
+  isCollectionPopulationQuery,
   isPendingApprovalQuery,
   detectAnalyticalRequest,
   shouldApplySessionFinanceFilters,
@@ -6814,5 +6818,774 @@ describe('PermaTrax AI chatbot (logic)', () => {
     expect(r.answer).not.toMatch(/FIN-2026-702/);
     expect(r.answer).not.toMatch(/SEG-2026-701/);
     expect(r.answer).not.toMatch(/kartu kemampuan|Capability/i);
+  });
+
+  it('PAI-DIQ-013 RT-89: bagian terbesar dari anggaran is realizationPct not Total Budget', async () => {
+    const q =
+      'Dari semua Finance Project yang masih ACTIVE, cari 5 project yang sudah memakai bagian terbesar dari anggaran yang tersedia masing-masing. Urutkan dari yang paling besar.';
+    expect(isRealizationPctRankingPhrase(q)).toBe(true);
+    expect(detectRankingMetric(q)).toBe('realizationPct');
+    expect(detectFinanceMode(q)).toBe('top_budget');
+    const prisma = makePrisma();
+    (prisma as any).financeProject.findMany = jest.fn().mockResolvedValue([
+      {
+        code: 'FIN-LO-USE',
+        name: 'Huge budget low use',
+        totalBudget: 5100000000,
+        materialBudget: 1,
+        jasaBudget: 1,
+        materialSpent: 1,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-HI-USE',
+        name: 'Small budget high use',
+        totalBudget: 100,
+        materialBudget: 1,
+        jasaBudget: 1,
+        materialSpent: 90,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+    ]);
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    const r = await ai.chat(user, q, start.conversationId);
+    expect(r.answer).toMatch(/Persentase Realisasi/i);
+    expect(r.answer).not.toMatch(/Total Budget terbesar/i);
+    expect(r.answer.indexOf('FIN-HI-USE')).toBeLessThan(
+      r.answer.indexOf('FIN-LO-USE'),
+    );
+  });
+
+  it('PAI-DIQ-013 RT-91/92: material then jasa usage ratio, not FAQ', async () => {
+    const materialQ =
+      'Dari seluruh Finance Project ACTIVE, cari 3 project yang sudah menghabiskan bagian terbesar dari alokasi materialnya.';
+    const jasaQ =
+      'Sekarang lakukan hal yang sama untuk biaya jasa. Project mana yang paling banyak memakai jatah biaya jasanya secara proporsional?';
+    expect(isMaterialPctRankingPhrase(materialQ)).toBe(true);
+    expect(detectRankingMetric(materialQ)).toBe('materialPct');
+    expect(isJasaPctRankingPhrase(jasaQ)).toBe(true);
+    expect(detectRankingMetric(jasaQ)).toBe('jasaPct');
+    expect(isCapabilityInquiry(jasaQ)).toBe(false);
+    expect(isKnowledgeDefinitionQuery(jasaQ)).toBe(false);
+    const prisma = makePrisma();
+    (prisma as any).financeProject.findMany = jest.fn().mockResolvedValue([
+      {
+        code: 'FIN-MAT',
+        name: 'High material pct',
+        totalBudget: 5100,
+        materialBudget: 10,
+        jasaBudget: 100,
+        materialSpent: 9,
+        jasaSpent: 1,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-JASA',
+        name: 'High jasa pct',
+        totalBudget: 4000,
+        materialBudget: 100,
+        jasaBudget: 10,
+        materialSpent: 1,
+        jasaSpent: 9,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-MID',
+        name: 'Mid',
+        totalBudget: 3000,
+        materialBudget: 100,
+        jasaBudget: 100,
+        materialSpent: 20,
+        jasaSpent: 20,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+    ]);
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    const mat = await ai.chat(user, materialQ, start.conversationId);
+    expect(mat.answer).toMatch(/Persentase Material|Material/i);
+    expect(mat.answer).not.toMatch(/Total Budget terbesar/i);
+    expect(mat.answer).toMatch(/FIN-MAT/);
+    const jasa = await ai.chat(user, jasaQ, start.conversationId);
+    expect(jasa.answer).toMatch(/Persentase Jasa|Jasa/i);
+    expect(jasa.answer).not.toMatch(/Apa itu Finance Project/i);
+    expect(jasa.answer).toMatch(/FIN-JASA/);
+  });
+
+  it('PAI-DIQ-015 RT-95/96: collection filters return all matches not one object', async () => {
+    const q95 =
+      'Aku mau lihat semua project yang masih berjalan, jenis projectnya SITE, dan sampai sekarang belum ada anggaran yang terpakai.';
+    const q96 =
+      'Cari project SITE yang masih aktif dan belum mencatat pengeluaran sama sekali.';
+    expect(isCapabilityInquiry(q95)).toBe(false);
+    expect(isZeroRealizationPopulationQuery(q95)).toBe(true);
+    expect(isCollectionPopulationQuery(q95)).toBe(true);
+    expect(detectFinanceMode(q95)).toBe('filtered_list');
+    expect(isZeroRealizationPopulationQuery(q96)).toBe(true);
+    expect(isCollectionPopulationQuery(q96)).toBe(true);
+    expect(detectFinanceMode(q96)).toBe('filtered_list');
+    const prisma = makePrisma();
+    const rows = [
+      {
+        code: 'SITE-2026-004',
+        name: 'Site Danau',
+        totalBudget: 7000000,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+      {
+        code: 'SITE-2026-005',
+        name: 'Site Kali',
+        totalBudget: 8000000,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+      {
+        code: 'SITE-2026-006',
+        name: 'Site Spent',
+        totalBudget: 1000,
+        materialSpent: 10,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+      {
+        code: 'SEG-2026-004',
+        name: 'Seg Zero',
+        totalBudget: 1000,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+    ];
+    (prisma as any).financeProject.findMany = jest.fn(async (args: any) => {
+      const hier = args?.where?.hierarchyLevel;
+      const status = args?.where?.status;
+      return rows.filter((r) => {
+        if (hier && r.hierarchyLevel !== hier) return false;
+        if (status && r.status !== status) return false;
+        return true;
+      });
+    });
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    const a = await ai.chat(user, q95, start.conversationId);
+    expect(a.answer).toMatch(/Ditemukan 2 project/i);
+    expect(a.answer).toMatch(/SITE-2026-004/);
+    expect(a.answer).toMatch(/SITE-2026-005/);
+    expect(a.answer).not.toMatch(/SITE-2026-006/);
+    expect(a.answer).not.toMatch(/SEG-2026-004/);
+    const b = await ai.chat(user, q96, start.conversationId);
+    expect(b.answer).toMatch(/Ditemukan 2 project/i);
+    expect(b.answer).toMatch(/SITE-2026-004/);
+    expect(b.answer).toMatch(/SITE-2026-005/);
+  });
+
+  it('PAI-DIQ-013 RT-98/99: percent ranking drops 0/0 and does not invent a tie', async () => {
+    const q =
+      'Dari seluruh Finance Project yang ACTIVE, cari 5 project yang paling besar porsi anggaran terpakainya dibandingkan anggaran masing-masing. Urutkan dari yang tertinggi.';
+    expect(detectRankingMetric(q)).toBe('realizationPct');
+    const prisma = makePrisma();
+    (prisma as any).financeProject.findMany = jest.fn().mockResolvedValue([
+      {
+        code: 'FIN-20',
+        name: 'Twenty',
+        totalBudget: 100,
+        materialBudget: 1,
+        jasaBudget: 1,
+        materialSpent: 20,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-10',
+        name: 'Ten',
+        totalBudget: 100,
+        materialBudget: 1,
+        jasaBudget: 1,
+        materialSpent: 10,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-45',
+        name: 'FourFive',
+        totalBudget: 100,
+        materialBudget: 1,
+        jasaBudget: 1,
+        materialSpent: 4.5,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-NA',
+        name: 'Undefined',
+        totalBudget: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        materialSpent: 0,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+    ]);
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    const r = await ai.chat(user, q, start.conversationId);
+    expect(r.answer).toMatch(/Persentase Realisasi/i);
+    expect(r.answer).toMatch(/FIN-20/);
+    expect(r.answer).toMatch(/FIN-10/);
+    expect(r.answer).not.toMatch(/FIN-NA/);
+    expect(r.answer).not.toMatch(/paling terbesar yang sama/i);
+  });
+
+  it('PAI-DIQ-013 RT-102/103: keep the same 3 for jasa, reset starts a jasaPct ranking', async () => {
+    const jasaSame =
+      'Sekarang untuk tiga project yang sama, bandingkan porsi biaya jasa yang sudah terpakai terhadap anggaran jasa masing-masing.';
+    const jasaReset =
+      'Abaikan hasil sebelumnya. Dari seluruh Finance Project ACTIVE, cari 3 project yang penggunaan jatah biaya jasanya paling tinggi secara proporsional.';
+    expect(isResultSetScopedFollowUp(jasaSame)).toBe(true);
+    expect(isJasaPctRankingPhrase(jasaSame)).toBe(true);
+    expect(isScopeResetQuery(jasaReset)).toBe(true);
+    expect(detectRankingMetric(jasaReset)).toBe('jasaPct');
+    expect(detectFinanceMode(jasaReset)).toBe('top_budget');
+    const prisma = makePrisma();
+    const rows = [
+      {
+        code: 'FIN-2026-001',
+        name: 'A',
+        totalBudget: 100,
+        materialBudget: 10,
+        jasaBudget: 10,
+        materialSpent: 1,
+        jasaSpent: 2,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'SEG-2026-011',
+        name: 'B',
+        totalBudget: 100,
+        materialBudget: 10,
+        jasaBudget: 0,
+        materialSpent: 5,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+      },
+      {
+        code: 'SEG-2026-007',
+        name: 'C',
+        totalBudget: 100,
+        materialBudget: 10,
+        jasaBudget: 0,
+        materialSpent: 1,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-2026-019',
+        name: 'Outsider',
+        totalBudget: 100,
+        materialBudget: 100,
+        jasaBudget: 10,
+        materialSpent: 1,
+        jasaSpent: 9,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+    ];
+    (prisma as any).financeProject.findMany = jest.fn(async (args: any) => {
+      const inn = args?.where?.code?.in;
+      if (inn) return rows.filter((r) => inn.includes(r.code));
+      return rows;
+    });
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    await ai.chat(
+      user,
+      'Dari seluruh Finance Project ACTIVE, cari 3 project yang menghabiskan bagian terbesar dari alokasi materialnya.',
+      start.conversationId,
+    );
+    const same = await ai.chat(user, jasaSame, start.conversationId);
+    expect(same.answer).toMatch(/FIN-2026-001/);
+    expect(same.answer).toMatch(/SEG-2026-011/);
+    expect(same.answer).toMatch(/SEG-2026-007/);
+    expect(same.answer).not.toMatch(/FIN-2026-019/);
+    const reset = await ai.chat(user, jasaReset, start.conversationId);
+    expect(reset.answer).toMatch(/Persentase Penggunaan Jasa|Jasa/i);
+    expect(reset.answer).not.toMatch(/Ditemukan 15 project|Filter project sekarang/i);
+    expect(reset.answer).toMatch(/FIN-2026-019/);
+  });
+
+  it('PAI-DIQ-015 RT-106/107: zero-budget phrase stamps Rp0; sisakan lagi stays a filter', async () => {
+    const q106 =
+      'Project mana saja yang masih berjalan, jenisnya SITE, dan belum menggunakan budget sama sekali?';
+    const q107 = 'Sekarang sisakan lagi yang realisasinya masih Rp0.';
+    expect(isZeroRealizationPopulationQuery(q106)).toBe(true);
+    expect(detectFinanceMode(q106)).toBe('filtered_list');
+    expect(isResultSetRetainedFilterQuery(q107)).toBe(true);
+    expect(isRankingPatchFollowUp(q107)).toBe(false);
+    expect(detectFinanceMode(q107)).toBe('filtered_list');
+    const prisma = makePrisma();
+    const rows = [
+      {
+        code: 'FIN-S1',
+        name: 'Site zero',
+        totalBudget: 10,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+      {
+        code: 'FIN-S2',
+        name: 'Site spent',
+        totalBudget: 10,
+        materialSpent: 4,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+      {
+        code: 'FIN-G1',
+        name: 'Seg zero',
+        totalBudget: 10,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+    ];
+    (prisma as any).financeProject.findMany = jest.fn(async (args: any) => {
+      const inn = args?.where?.code?.in;
+      const hier = args?.where?.hierarchyLevel;
+      let out = rows;
+      if (inn) out = out.filter((r) => inn.includes(r.code));
+      if (hier) out = out.filter((r) => r.hierarchyLevel === hier);
+      return out;
+    });
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    const direct = await ai.chat(user, q106, start.conversationId);
+    expect(direct.answer).toMatch(/Realisasi Rp0/i);
+    expect(direct.answer).toMatch(/FIN-S1/);
+    expect(direct.answer).not.toMatch(/FIN-S2/);
+    await ai.chat(user, 'Tampilkan semua Finance Project ACTIVE.', start.conversationId);
+    await ai.chat(
+      user,
+      'Dari hasil itu, sisakan yang tipe SITE saja.',
+      start.conversationId,
+    );
+    const step3 = await ai.chat(user, q107, start.conversationId);
+    expect(step3.answer).toMatch(/Realisasi Rp0|Ditemukan/i);
+    expect(step3.answer).not.toMatch(/Top 10 Finance Project — Realisasi terbesar/i);
+    expect(step3.answer).toMatch(/FIN-S1/);
+    expect(step3.answer).not.toMatch(/FIN-G1/);
+  });
+
+  it('PAI-DIQ-013 TC-111: material pct Top 3 excludes zero-denominator n/a', async () => {
+    const q =
+      'Dari seluruh Finance Project ACTIVE, cari 3 project dengan persentase penggunaan material budget paling tinggi. Tampilkan material spent, material budget, dan perhitungannya.';
+    expect(shouldReuseActiveResultSet(q)).toBe(false);
+    expect(detectRankingMetric(q)).toBe('materialPct');
+    const prisma = makePrisma();
+    const rows = [
+      {
+        code: 'FIN-2026-001',
+        name: 'Valid high',
+        totalBudget: 100,
+        materialBudget: 90,
+        jasaBudget: 1,
+        materialSpent: 1,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-2026-019',
+        name: 'Valid zero pct',
+        totalBudget: 100,
+        materialBudget: 50,
+        jasaBudget: 1,
+        materialSpent: 0,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-2026-002',
+        name: 'Valid mid',
+        totalBudget: 100,
+        materialBudget: 100,
+        jasaBudget: 1,
+        materialSpent: 0.5,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'SEG-2026-007',
+        name: 'NA mat',
+        totalBudget: 100,
+        materialBudget: 0,
+        jasaBudget: 1,
+        materialSpent: 0,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+      },
+      {
+        code: 'SEG-2026-038',
+        name: 'NA mat 2',
+        totalBudget: 100,
+        materialBudget: 0,
+        jasaBudget: 1,
+        materialSpent: 999.6,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+      },
+    ];
+    (prisma as any).financeProject.findMany = jest.fn(async (args: any) => {
+      const inn = args?.where?.code?.in;
+      if (inn) return rows.filter((r) => inn.includes(r.code));
+      return rows;
+    });
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    await ai.chat(
+      user,
+      'Dari seluruh Finance Project ACTIVE, tampilkan 5 project dengan persentase realisasi terhadap total budget paling tinggi.',
+      start.conversationId,
+    );
+    const r = await ai.chat(user, q, start.conversationId);
+    expect(r.answer).toMatch(/Top 3.*Material/i);
+    expect(r.answer).toMatch(/FIN-2026-001/);
+    expect(r.answer).not.toMatch(/SEG-2026-007/);
+    expect(r.answer).not.toMatch(/SEG-2026-038/);
+    const follow = await ai.chat(
+      user,
+      'Untuk tiga project yang sama persis, bandingkan persentase penggunaan jasa budget masing-masing. Jangan ubah daftar projectnya.',
+      start.conversationId,
+    );
+    expect(follow.answer).not.toMatch(/SEG-2026-007/);
+    expect(follow.answer).toMatch(/FIN-2026-001/);
+  });
+
+  it('PAI-DIQ-015 TC-117: direct ACTIVE+SITE+Rp0 after reset is a list not one object', async () => {
+    const q =
+      'Abaikan seluruh hasil sebelumnya. Tampilkan semua Finance Project yang memenuhi ketiga kondisi sekaligus: status ACTIVE, tipe SITE, dan realisasi Rp0.';
+    expect(isScopeResetQuery(q)).toBe(true);
+    expect(isOrdinalReference(q)).toBe(false);
+    expect(isAllMatchingPopulationQuery(q)).toBe(true);
+    expect(isZeroRealizationPopulationQuery(q)).toBe(true);
+    expect(detectFinanceMode(q)).toBe('filtered_list');
+    const prisma = makePrisma();
+    const rows = [
+      {
+        code: 'SITE-2026-041',
+        name: 'Site D',
+        totalBudget: 10,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+      {
+        code: 'SITE-2026-042',
+        name: 'Site E',
+        totalBudget: 10,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+      {
+        code: 'SEG-2026-041',
+        name: 'Seg',
+        totalBudget: 10,
+        materialSpent: 0,
+        jasaSpent: 0,
+        materialBudget: 0,
+        jasaBudget: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+        poCustomerNumber: null,
+        parent: null,
+      },
+    ];
+    (prisma as any).financeProject.findMany = jest.fn(async (args: any) => {
+      const hier = args?.where?.hierarchyLevel;
+      return rows.filter((r) => !hier || r.hierarchyLevel === hier);
+    });
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    await ai.chat(user, 'Tampilkan semua Finance Project yang statusnya ACTIVE.', start.conversationId);
+    const r = await ai.chat(user, q, start.conversationId);
+    expect(r.answer).toMatch(/Ditemukan 2 project/i);
+    expect(r.answer).toMatch(/SITE-2026-041/);
+    expect(r.answer).toMatch(/SITE-2026-042/);
+    expect(r.answer).not.toMatch(/Berdasarkan data SITE-2026-041 — Site D/i);
+    expect(r.answer).not.toMatch(/SEG-2026-041/);
+  });
+
+  it('PAI-DIQ-013 RT-119: same-set jasa % switch must not ask for two codes', async () => {
+    const materialQ =
+      'Dari seluruh Finance Project ACTIVE, cari 3 project dengan persentase penggunaan material budget paling tinggi. Tampilkan material spent, material budget, dan perhitungannya. Project dengan material budget Rp0 tidak boleh digunakan sebagai nilai persentase dalam ranking.';
+    const jasaSame =
+      'Untuk project yang sama persis dari hasil tadi, bandingkan persentase penggunaan jasa budget masing-masing. Jangan menambah atau mengganti project.';
+    expect(isResultSetScopedFollowUp(jasaSame)).toBe(true);
+    expect(isJasaPctRankingPhrase(jasaSame)).toBe(true);
+    expect(detectFinanceMode(jasaSame)).toBe('top_budget');
+    expect(detectRankingMetric(jasaSame)).toBe('jasaPct');
+    const prisma = makePrisma();
+    const rows = [
+      {
+        code: 'FIN-2026-001',
+        name: 'A',
+        totalBudget: 100,
+        materialBudget: 90,
+        jasaBudget: 10,
+        materialSpent: 1,
+        jasaSpent: 2,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-2026-002',
+        name: 'B',
+        totalBudget: 100,
+        materialBudget: 80,
+        jasaBudget: 20,
+        materialSpent: 0,
+        jasaSpent: 1,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-2026-003',
+        name: 'C',
+        totalBudget: 100,
+        materialBudget: 70,
+        jasaBudget: 30,
+        materialSpent: 0,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'SEG-2026-099',
+        name: 'Outsider',
+        totalBudget: 100,
+        materialBudget: 0,
+        jasaBudget: 1,
+        materialSpent: 9,
+        jasaSpent: 1,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+      },
+    ];
+    (prisma as any).financeProject.findMany = jest.fn(async (args: any) => {
+      const inn = args?.where?.code?.in;
+      if (inn) return rows.filter((r) => inn.includes(r.code));
+      return rows;
+    });
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    const mat = await ai.chat(user, materialQ, start.conversationId);
+    expect(mat.answer).toMatch(/Top 3.*Material/i);
+    expect(mat.answer).toMatch(/FIN-2026-001/);
+    expect(mat.answer).not.toMatch(/SEG-2026-099/);
+    const follow = await ai.chat(user, jasaSame, start.conversationId);
+    expect(follow.answer).not.toMatch(/Tidak lengkap untuk membandingkan/i);
+    expect(follow.answer).not.toMatch(/Sebutkan kedua kode project/i);
+    expect(follow.answer).toMatch(/Jasa/i);
+    expect(follow.answer).toMatch(/FIN-2026-001/);
+    expect(follow.answer).toMatch(/FIN-2026-002/);
+    expect(follow.answer).toMatch(/FIN-2026-003/);
+    expect(follow.answer).not.toMatch(/SEG-2026-099/);
+  });
+
+  it('PAI-DIQ-013 RT-127/128: same-set jasa % then realization % ranking, not ratio-search', async () => {
+    const materialQ =
+      'Dari seluruh Finance Project ACTIVE, cari 3 project dengan persentase penggunaan material budget paling tinggi. Tampilkan material spent, material budget, dan persentasenya.';
+    const jasaQ =
+      'Sekarang untuk tiga project yang sama tadi, bandingkan persentase penggunaan jasa budgetnya. Gunakan project yang sama, jangan cari project lain.';
+    const realQ =
+      'Dari project tersebut, sekarang urutkan berdasarkan persentase realisasi terhadap total budget dari yang paling tinggi. Tetap gunakan tiga project yang sama.';
+    expect(isObjectComparisonQuery(jasaQ)).toBe(false);
+    expect(isJasaPctRankingPhrase(jasaQ)).toBe(true);
+    expect(detectFinanceMode(jasaQ)).toBe('top_budget');
+    expect(detectRankingMetric(jasaQ)).toBe('jasaPct');
+    expect(isPopulationRetentionOnly('Gunakan project yang sama, jangan cari project lain.')).toBe(
+      true,
+    );
+    expect(splitChainedRankingQuery(jasaQ)).toBeNull();
+    expect(detectAnalyticalRequest(jasaQ)).toBeNull();
+    expect(isRealizationPctRankingPhrase(realQ)).toBe(true);
+    expect(detectFinanceMode(realQ)).toBe('top_budget');
+    expect(detectRankingMetric(realQ)).toBe('realizationPct');
+    expect(splitChainedRankingQuery(realQ)).toBeNull();
+    const prisma = makePrisma();
+    const rows = [
+      {
+        code: 'FIN-2026-001',
+        name: 'A',
+        totalBudget: 1000,
+        materialBudget: 500,
+        jasaBudget: 100,
+        materialSpent: 5.55,
+        jasaSpent: 20,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-2026-002',
+        name: 'B',
+        totalBudget: 5100,
+        materialBudget: 2000,
+        jasaBudget: 200,
+        materialSpent: 0,
+        jasaSpent: 10,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'FIN-2026-003',
+        name: 'C',
+        totalBudget: 255,
+        materialBudget: 100,
+        jasaBudget: 50,
+        materialSpent: 0,
+        jasaSpent: 0,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SITE',
+        isOverbudget: false,
+      },
+      {
+        code: 'SEG-2026-099',
+        name: 'Outsider',
+        totalBudget: 10,
+        materialBudget: 0,
+        jasaBudget: 1,
+        materialSpent: 9,
+        jasaSpent: 1,
+        status: 'ACTIVE',
+        hierarchyLevel: 'SEGMENT',
+        isOverbudget: false,
+      },
+    ];
+    (prisma as any).financeProject.findMany = jest.fn(async (args: any) => {
+      const inn = args?.where?.code?.in;
+      if (inn) return rows.filter((r) => inn.includes(r.code));
+      return rows;
+    });
+    const { ai } = makeServices(prisma);
+    const start = await ai.chat(user, 'Aku mau bahas Finance Project.');
+    const mat = await ai.chat(user, materialQ, start.conversationId);
+    expect(mat.answer).toMatch(/Material/i);
+    expect(mat.answer).toMatch(/FIN-2026-001/);
+    expect(mat.answer).not.toMatch(/SEG-2026-099/);
+    const jasa = await ai.chat(user, jasaQ, start.conversationId);
+    expect(jasa.answer).not.toMatch(/operasi: Realisasi \/ Total Budget/i);
+    expect(jasa.answer).not.toMatch(/pilih salah satu/i);
+    expect(jasa.answer).toMatch(/Jasa/i);
+    expect(jasa.answer).toMatch(/FIN-2026-001/);
+    expect(jasa.answer).toMatch(/FIN-2026-002/);
+    expect(jasa.answer).toMatch(/FIN-2026-003/);
+    expect(jasa.answer).not.toMatch(/SEG-2026-099/);
+    const real = await ai.chat(user, realQ, start.conversationId);
+    expect(real.answer).not.toMatch(/pilih salah satu/i);
+    expect(real.answer).toMatch(/Realisasi/i);
+    expect(real.answer).toMatch(/FIN-2026-001/);
+    expect(real.answer).not.toMatch(/SEG-2026-099/);
   });
 });

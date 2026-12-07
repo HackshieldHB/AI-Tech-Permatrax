@@ -7,6 +7,7 @@ import type { MoveNodeCommand, DeleteNodeCommand, AddEdgeCommand } from '../comm
 import { useCommandStore } from '../../../store/useCommandStore';
 import { useDesignStore } from '../../../store/useDesignStore';
 import { finalizeEdgeDrawing } from '../edgeLogic';
+import { polesAlongLine } from '../utils/polePlacement';
 
 const HIDE_ON_EDIT_ON = [
   'topo-backbone-circle',
@@ -15,9 +16,8 @@ const HIDE_ON_EDIT_ON = [
   'topo-odc-label',
   'topo-odp-circle',
   'topo-odp-label',
-  'topo-feeder-line',
-  'topo-dist-line',
   'topo-drop-line',
+  'topo-drop-peer-line',
   'topo-closure-circle',
   'topo-closure-label',
   'topo-tiang-circle',
@@ -33,6 +33,19 @@ const NODE_COLORS: Record<string, string> = {
   POLE: '#4B5563',
   CONNECTOR: '#14B8A6',
 };
+
+function createReadOnlyMarker(
+  map: maplibregl.Map,
+  coordinates: [number, number],
+  nodeType: string,
+) {
+  const el = document.createElement('div');
+  el.style.cssText =
+    'width:14px;height:14px;border-radius:50%;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);';
+  el.style.background = NODE_COLORS[nodeType] ?? '#4B5563';
+  el.title = nodeType;
+  return new maplibregl.Marker({ element: el }).setLngLat(coordinates).addTo(map);
+}
 
 function createDraggableMarker(
   map: maplibregl.Map,
@@ -205,8 +218,10 @@ export function useDesignModeMarkers(params: {
   editMode: boolean;
   /** JLM Extra A: keep MANUAL nodes visible during Backbone/Target pick (read-only) */
   forceShowMarkers?: boolean;
+  /** 40, 50, or 60. Used when a finished FO cable should receive poles. */
+  poleSpacing?: number;
 }): void {
-  const { mapRef, editMode, forceShowMarkers = false } = params;
+  const { mapRef, editMode, forceShowMarkers = false, poleSpacing = 50 } = params;
   const markersRef = useRef<Record<string, maplibregl.Marker>>({});
   const dragStartCoordsRef = useRef<Record<string, [number, number]>>({});
 
@@ -303,7 +318,7 @@ export function useDesignModeMarkers(params: {
   }, [editMode, forceShowMarkers, mapRef]);
 
   useEffect(() => {
-    if (!editMode) return;
+    if (!editMode && !forceShowMarkers) return;
     const map = mapRef.current;
     if (!map) return;
 
@@ -311,9 +326,25 @@ export function useDesignModeMarkers(params: {
       if (
         state.nodes === prev.nodes &&
         state.drawingEdgeStartRef === prev.drawingEdgeStartRef &&
+        state.drawingEdgeCoords === prev.drawingEdgeCoords &&
         state.selectedFeatureRef === prev.selectedFeatureRef &&
         state.activeTool === prev.activeTool
       ) return;
+
+      if (state.drawingEdgeCoords !== prev.drawingEdgeCoords || state.drawingEdgeStartRef !== prev.drawingEdgeStartRef) {
+        const ghost = map.getSource('ghost-edge-source') as maplibregl.GeoJSONSource | undefined;
+        const start = state.drawingEdgeStartRef ? state.nodes[state.drawingEdgeStartRef] : null;
+        if (ghost) {
+          ghost.setData({
+            type: 'Feature',
+            geometry: {
+              type: 'LineString',
+              coordinates: start ? [start.coordinates, ...state.drawingEdgeCoords] : [],
+            },
+            properties: {},
+          });
+        }
+      }
 
       if (state.activeTool !== prev.activeTool) {
         if (map.getLayer('ghost-edge-layer')) {
@@ -326,7 +357,9 @@ export function useDesignModeMarkers(params: {
       // ADD: nodes in state but not in markersRef
       for (const [refId, node] of Object.entries(state.nodes)) {
         if (markersRef.current[refId]) continue;
-        markersRef.current[refId] = createDraggableMarker(map, refId, node.coordinates, node.type, dragStartCoordsRef);
+        markersRef.current[refId] = editMode
+          ? createDraggableMarker(map, refId, node.coordinates, node.type, dragStartCoordsRef)
+          : createReadOnlyMarker(map, node.coordinates, node.type);
       }
       
       // REMOVE: markers without corresponding node
@@ -428,12 +461,15 @@ export function useDesignModeMarkers(params: {
         }
       });
     };
-  }, [editMode, mapRef]);
+  }, [editMode, forceShowMarkers, mapRef]);
 
   useEffect(() => {
-    if (!editMode) return;
     const map = mapRef.current;
     if (!map) return;
+
+    let cleanup = () => {};
+    const start = () => {
+      if (!map.isStyleLoaded()) return;
 
     const GHOST_SOURCE_ID = 'ghost-edge-source';
     const GHOST_LAYER_ID = 'ghost-edge-layer';
@@ -492,6 +528,21 @@ export function useDesignModeMarkers(params: {
       });
     }
 
+    const syncEdges = () => {
+      const source = map.getSource(DRAFT_SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
+      if (!source) return;
+      const features = Object.values(useDesignStore.getState().edges).map((edge) => ({
+        type: 'Feature' as const,
+        properties: { id: edge.refId, type: edge.type, ...edge.properties },
+        geometry: {
+          type: 'LineString' as const,
+          coordinates: edge.coordinates,
+        },
+      }));
+      source.setData({ type: 'FeatureCollection', features });
+    };
+    syncEdges();
+
     const unsubscribeEdges = useDesignStore.subscribe((state, prev) => {
       if (state.edges === prev.edges) return;
       const source = map.getSource(DRAFT_SOURCE_ID) as maplibregl.GeoJSONSource;
@@ -533,7 +584,9 @@ export function useDesignModeMarkers(params: {
       }
     };
 
-    map.on('mousemove', onMouseMove);
+    if (editMode) {
+      map.on('mousemove', onMouseMove);
+    }
 
     // ── DBLCLICK handler: finalize edge drawing ──────────────────
     const onDblClick = (e: maplibregl.MapMouseEvent) => {
@@ -548,24 +601,60 @@ export function useDesignModeMarkers(params: {
       const cmd = finalizeEdgeDrawing(state);
       if (cmd) {
         useCommandStore.getState().dispatch(cmd);
+        if (cmd.edgeType === 'FEEDER' || cmd.edgeType === 'DISTRIBUTION') {
+          try {
+            const existing = Object.values(useDesignStore.getState().nodes)
+              .filter((node) => node.type === 'POLE')
+              .map((node) => node.coordinates as [number, number]);
+            const placed = polesAlongLine(cmd.coordinates, poleSpacing, existing);
+            if (placed.error) {
+              toast.error(`Kabel tersimpan. ${placed.error}`);
+            } else {
+              for (const point of placed.poles) {
+                useCommandStore.getState().dispatch({
+                  type: 'AddNode',
+                  refId: crypto.randomUUID(),
+                  nodeType: 'POLE',
+                  coordinates: point,
+                  origin: 'AUTO',
+                  properties: { autoPoleFor: cmd.refId },
+                });
+              }
+              if (placed.poles.length > 0) {
+                toast.success(`${placed.poles.length} tiang otomatis setiap ${poleSpacing} m di sepanjang kabel`);
+              }
+            }
+          } catch {
+            toast.error('Kabel tersimpan, tetapi tiang otomatis gagal dibuat');
+          }
+        }
       }
       // Always clear drawing state on dblclick, even if cmd was null (e.g. 0 waypoints)
       useDesignStore.setState({ drawingEdgeStartRef: null, drawingEdgeCoords: [] });
     };
 
     // Disable map doubleClickZoom so our handler fires cleanly
-    map.doubleClickZoom.disable();
-    map.on('dblclick', onDblClick);
+    if (editMode) {
+      map.doubleClickZoom.disable();
+      map.on('dblclick', onDblClick);
+    }
 
-    return () => {
+    cleanup = () => {
       map.off('mousemove', onMouseMove);
       map.off('dblclick', onDblClick);
-      map.doubleClickZoom.enable();
+      if (editMode) map.doubleClickZoom.enable();
       unsubscribeEdges();
       if (map.getLayer(GHOST_LAYER_ID)) map.removeLayer(GHOST_LAYER_ID);
       if (map.getSource(GHOST_SOURCE_ID)) map.removeSource(GHOST_SOURCE_ID);
-      if (map.getLayer(DRAFT_LAYER_ID)) map.removeLayer(DRAFT_LAYER_ID);
-      if (map.getSource(DRAFT_SOURCE_ID)) map.removeSource(DRAFT_SOURCE_ID);
     };
-  }, [editMode, mapRef]);
+    };
+
+    if (map.isStyleLoaded()) start();
+    else map.once('load', start);
+
+    return () => {
+      map.off('load', start);
+      cleanup();
+    };
+  }, [editMode, mapRef, poleSpacing]);
 }

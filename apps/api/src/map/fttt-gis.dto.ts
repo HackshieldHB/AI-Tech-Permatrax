@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  Allow,
   ArrayMaxSize,
   IsArray,
   IsIn,
@@ -103,13 +104,95 @@ export class CalculateFtttDto {
   @MinLength(1)
   startTowerId!: string;
 
+  /** One destination. Kept so a single-pair request still validates. */
+  @IsOptional()
   @IsString()
   @MinLength(1)
-  destTowerId!: string;
+  destTowerId?: string;
+
+  /** STAR: one start, several independent ending towers. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(8)
+  @IsString({ each: true })
+  destTowerIds?: string[];
 
   @ValidateNested()
   @Type(() => FtttPlanningRatesDto)
   rates!: FtttPlanningRatesDto;
+}
+
+export class DiscoverFtttDto {
+  @IsIn(['RADIUS', 'POLYGON'])
+  areaMethod!: 'RADIUS' | 'POLYGON';
+
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  @Max(50000)
+  radiusMeters?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  centerLat?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  centerLon?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  polygon?: number[][];
+}
+
+export class RecalculateFtttDto {
+  @IsArray()
+  @ArrayMaxSize(5000)
+  coordinates!: number[][];
+
+  @ValidateNested()
+  @Type(() => FtttPlanningRatesDto)
+  rates!: FtttPlanningRatesDto;
+}
+
+export class CreateFiberLinkDto {
+  @IsString()
+  @MinLength(1)
+  startTowerId!: string;
+
+  @IsString()
+  @MinLength(1)
+  endTowerId!: string;
+
+  @IsArray()
+  @ArrayMaxSize(5000)
+  coordinates!: number[][];
+
+  @IsIn(['EXISTING', 'ON_PROGRESS', 'PLANNING'])
+  workStatus!: 'EXISTING' | 'ON_PROGRESS' | 'PLANNING';
+
+  @IsIn(['MANUAL', 'KMZ', 'ENGINE', 'USER_EDIT'])
+  geometrySource!: 'MANUAL' | 'KMZ' | 'ENGINE' | 'USER_EDIT';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  notes?: string;
+}
+
+export class SaveFtttDraftDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(160)
+  name!: string;
+
+  @Allow()
+  payload?: unknown;
 }
 
 export class UpsertGisTowerDto {
@@ -141,6 +224,10 @@ export class UpsertGisTowerDto {
   status?: 'EXISTING' | 'ON_PROGRESS' | 'PLANNING';
 
   @IsOptional()
+  @IsIn(['SST', 'MONOPOLE', 'MCV'])
+  towerType?: 'SST' | 'MONOPOLE' | 'MCV' | null;
+
+  @IsOptional()
   @IsString()
   @MaxLength(2000)
   notes?: string;
@@ -167,8 +254,13 @@ export class CreateGisTowerDto {
   @Max(180)
   longitude!: number;
 
+  @IsOptional()
   @IsIn(['EXISTING', 'ON_PROGRESS', 'PLANNING'])
-  status!: 'EXISTING' | 'ON_PROGRESS' | 'PLANNING';
+  status?: 'EXISTING' | 'ON_PROGRESS' | 'PLANNING';
+
+  @IsOptional()
+  @IsIn(['SST', 'MONOPOLE', 'MCV'])
+  towerType?: 'SST' | 'MONOPOLE' | 'MCV';
 
   @IsOptional()
   @IsString()

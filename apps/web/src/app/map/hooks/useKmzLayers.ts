@@ -13,6 +13,7 @@ import {
   NETWORK_OBJECT_COLORS,
   NETWORK_OBJECT_RADIUS,
 } from '../utils/geojsonMapper'; // JLM Issue 4
+import { kmzPointPopupHtml } from '../utils/kmzPointPopup';
 
 // JLM Issue 4: build a maplibre 'match' expr that maps tagged object type → value
 function objTypeMatch(
@@ -133,6 +134,7 @@ export function useKmzLayers(params: {
 
     type KmzHandlers = {
       circleId: string; // FIX
+      symbolId: string;
       onClick: (e: maplibregl.MapLayerMouseEvent) => void; // FIX
       onEnter: () => void; // FIX
       onLeave: () => void; // FIX
@@ -214,28 +216,24 @@ export function useKmzLayers(params: {
 
         const onClick = (e: maplibregl.MapLayerMouseEvent) => {
           if (!e.features?.length) return; // FIX
-          const props = (e.features[0].properties || {}) as Record<string, unknown>; // FIX
-          const nameRaw = props.name ?? props.Name ?? props.description ?? 'KMZ Point'; // FIX
-          const name = String(nameRaw); // FIX
-          const descRaw = props.description; // FIX
-          const desc = descRaw != null ? String(descRaw) : ''; // FIX
-          new maplibregl.Popup() // FIX
-            .setLngLat(e.lngLat) // FIX
-            .setHTML(`
-          <div style="font-family:sans-serif;padding:4px">
-            <div style="font-weight:700;font-size:13px;color:#111;margin-bottom:4px">
-              ${name}
-            </div>
-            ${
-              desc && desc !== name
-                ? `<div style="font-size:11px;color:#6B7280">${desc}</div>`
-                : ''
-            }
-            <div style="font-size:10px;color:#9CA3AF;margin-top:4px">
-              Layer: ${layer.name}
-            </div>
-          </div>
-        `) // FIX
+          const feature = e.features[0];
+          const props = (feature.properties || {}) as Record<string, unknown>; // FIX
+          const geometry = feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint'
+            ? feature.geometry
+            : null;
+          const stored = geometry?.type === 'Point'
+            ? geometry.coordinates
+            : null;
+          new maplibregl.Popup({ maxWidth: '260px' }) // FIX
+            .setLngLat(stored && stored.length >= 2
+              ? [Number(stored[0]), Number(stored[1])]
+              : e.lngLat) // FIX
+            .setHTML(kmzPointPopupHtml({
+              properties: props,
+              geometry,
+              layerName: layer.name,
+              click: { lng: e.lngLat.lng, lat: e.lngLat.lat },
+            })) // FIX
             .addTo(map); // FIX
         }; // FIX
         const onEnter = () => {
@@ -245,9 +243,10 @@ export function useKmzLayers(params: {
           map.getCanvas().style.cursor = ''; // FIX
         }; // FIX
         map.on('click', circleId, onClick); // FIX
+        map.on('click', symbolId, onClick); // FIX
         map.on('mouseenter', circleId, onEnter); // FIX
         map.on('mouseleave', circleId, onLeave); // FIX
-        kmzHandlers.push({ circleId, onClick, onEnter, onLeave }); // FIX
+        kmzHandlers.push({ circleId, symbolId, onClick, onEnter, onLeave }); // FIX
       }
 
       if (hasLine) {
@@ -292,8 +291,9 @@ export function useKmzLayers(params: {
     });
 
     return () => {
-      kmzHandlers.forEach(({ circleId, onClick, onEnter, onLeave }) => {
+      kmzHandlers.forEach(({ circleId, symbolId, onClick, onEnter, onLeave }) => {
         map.off('click', circleId, onClick); // FIX
+        map.off('click', symbolId, onClick); // FIX
         map.off('mouseenter', circleId, onEnter); // FIX
         map.off('mouseleave', circleId, onLeave); // FIX
       }); // FIX
@@ -343,7 +343,7 @@ export function useKmzLayers(params: {
       const color = colors[Math.floor(Math.random() * colors.length)]; // FIX
 
       const saved = await apiPost<GisLayer>('/map/layers', {
-        name: file.name.replace(/\.(kmz|kml)$/i, ''), // FIX
+        name: file.name, // keep the original filename, including the extension
         fileUrl: '', // FIX: optional file storage later
         geoJson, // FIX
         color, // FIX

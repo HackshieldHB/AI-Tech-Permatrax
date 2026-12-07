@@ -2,6 +2,7 @@ import {
   assignHomepassToOdps,
   clusterHomepassForOdp,
   expandHomepassViaPeers,
+  coveragePercent,
   formatCoverageToast,
   redistributeHomepassLoads,
   resolveCoverageGapFillPasses,
@@ -122,6 +123,13 @@ describe('odpHomepassCoverage', () => {
     const toast = formatCoverageToast(report, 8);
     expect(toast.ok).toBe(false);
     expect(toast.message).toMatch(/tanpa Homepass/i);
+    expect(coveragePercent(0, 0)).toBeNull();
+  });
+
+  it('reports coverage percent from covered and total homepass', () => {
+    expect(coveragePercent(16, 24)).toBe(66.67);
+    expect(coveragePercent(24, 24)).toBe(100);
+    expect(coveragePercent(0, 24)).toBe(0);
   });
 
   it('caps max ODP soft ceiling with spatial slack', () => {

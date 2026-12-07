@@ -42,6 +42,8 @@ export type RouteCandidate = {
   profile: 'driving' | 'foot';
   kind: FtttRoadKind;
   crossesWater: boolean;
+  /** True when a short tower-to-road segment was added. The tower coordinate itself is not moved. */
+  accessAdded?: boolean;
 };
 
 export type RouteEstimate = {
@@ -298,6 +300,151 @@ export function distancePointToSegmentMeters(point: LngLat, a: LngLat, b: LngLat
 
 export type WaterSegment = [LngLat, LngLat];
 
+const TOWER_ON_POINT_M = 8;
+const TOWER_ACCESS_MAX_M = 250;
+const HOOK_SCAN_M = 400;
+
+export type TowerConnection = {
+  coordinates: LngLat[];
+  connected: boolean;
+  accessAdded: boolean;
+  startGapM: number;
+  endGapM: number;
+  reason?: string;
+};
+
+function closestApproach(route: LngLat[], tower: LngLat, fromStart: boolean): { index: number; gapM: number } {
+  let index = fromStart ? 0 : route.length - 1;
+  let gapM = haversineMeters(route[index], tower);
+  let walked = 0;
+  if (fromStart) {
+    for (let i = 1; i < route.length - 1; i++) {
+      walked += haversineMeters(route[i - 1], route[i]);
+      if (walked > HOOK_SCAN_M) break;
+      const distance = haversineMeters(route[i], tower);
+      if (distance + 5 < gapM) {
+        gapM = distance;
+        index = i;
+      }
+    }
+    return { index, gapM };
+  }
+  for (let i = route.length - 2; i > 0; i--) {
+    walked += haversineMeters(route[i + 1], route[i]);
+    if (walked > HOOK_SCAN_M) break;
+    const distance = haversineMeters(route[i], tower);
+    if (distance + 5 < gapM) {
+      gapM = distance;
+      index = i;
+    }
+  }
+  return { index, gapM };
+}
+
+function pushDistinct(out: LngLat[], point: LngLat) {
+  const prev = out[out.length - 1];
+  if (prev && haversineMeters(prev, point) < 0.5) return;
+  out.push([point[0], point[1]]);
+}
+
+/**
+ * Road routers snap to the nearest road, so the returned line stops short of the tower.
+ * A gap of 8 m or less is closed by moving the route end onto the registered tower coordinate.
+ * A longer gap, up to 250 m, is kept as its own tower-to-road segment and included in the length.
+ * A longer gap, or a segment that crosses mapped water, is not a valid connected route.
+ * Tower asset coordinates are not changed, and the road route is not replaced by one straight line.
+ */
+export function connectRouteToTowers(
+  route: LngLat[],
+  start: LngLat,
+  end: LngLat,
+  water: WaterSegment[] = [],
+): TowerConnection {
+  if (route.length < 2) {
+    return {
+      coordinates: route.map((point) => [point[0], point[1]]),
+      connected: false,
+      accessAdded: false,
+      startGapM: Number.POSITIVE_INFINITY,
+      endGapM: Number.POSITIVE_INFINITY,
+      reason: 'Geometri jalur tidak cukup untuk disambungkan ke tower.',
+    };
+  }
+  const forward = haversineMeters(route[0], start) + haversineMeters(route[route.length - 1], end);
+  const backward = haversineMeters(route[route.length - 1], start) + haversineMeters(route[0], end);
+  let line = (backward + 1 < forward ? [...route].reverse() : route).map((point) => [point[0], point[1]] as LngLat);
+  const startHit = closestApproach(line, start, true);
+  const endHit = closestApproach(line, end, false);
+  if (endHit.index > startHit.index) {
+    line = line.slice(startHit.index, endHit.index + 1);
+  }
+  if (line.length < 2) {
+    return {
+      coordinates: route.map((point) => [point[0], point[1]]),
+      connected: false,
+      accessAdded: false,
+      startGapM: startHit.gapM,
+      endGapM: endHit.gapM,
+      reason: 'Jalur jalan tidak cukup setelah sambungan tower.',
+    };
+  }
+  const startGapM = haversineMeters(line[0], start);
+  const endGapM = haversineMeters(line[line.length - 1], end);
+  if (startGapM > TOWER_ACCESS_MAX_M || endGapM > TOWER_ACCESS_MAX_M) {
+    return {
+      coordinates: line,
+      connected: false,
+      accessAdded: false,
+      startGapM,
+      endGapM,
+      reason: 'Tower terlalu jauh dari jaringan jalan yang didapat. Garis lurus tidak dipakai sebagai jalur.',
+    };
+  }
+  const access: LngLat[][] = [];
+  if (startGapM > TOWER_ON_POINT_M) access.push([start, line[0]]);
+  if (endGapM > TOWER_ON_POINT_M) access.push([line[line.length - 1], end]);
+  if (water.length > 0 && access.some((segment) => routeCrossesWater(segment, water))) {
+    return {
+      coordinates: line,
+      connected: false,
+      accessAdded: false,
+      startGapM,
+      endGapM,
+      reason: 'Sambungan tower ke jalan memotong badan air. Jalur itu tidak ditandai valid.',
+    };
+  }
+  const coordinates: LngLat[] = [];
+  if (startGapM <= TOWER_ON_POINT_M) {
+    pushDistinct(coordinates, start);
+    for (let i = 1; i < line.length; i++) pushDistinct(coordinates, line[i]);
+  } else {
+    pushDistinct(coordinates, start);
+    for (const point of line) pushDistinct(coordinates, point);
+  }
+  if (endGapM <= TOWER_ON_POINT_M) {
+    coordinates[coordinates.length - 1] = [end[0], end[1]];
+  } else {
+    pushDistinct(coordinates, end);
+  }
+  if (coordinates.length < 2) {
+    return {
+      coordinates: line,
+      connected: false,
+      accessAdded: false,
+      startGapM,
+      endGapM,
+      reason: 'Geometri sambungan tower tidak valid.',
+    };
+  }
+  return {
+    coordinates,
+    connected: true,
+    accessAdded: startGapM > TOWER_ON_POINT_M || endGapM > TOWER_ON_POINT_M,
+    startGapM,
+    endGapM,
+  };
+}
+
 export function routeCrossesWater(
   route: LngLat[],
   water: WaterSegment[],
@@ -504,13 +651,20 @@ export type PresentedFtttRoute = RouteCandidate & {
 export function presentFtttRoutes(picked: RouteCandidate[], rates: FtttPlanningRates): PresentedFtttRoute[] {
   return picked.map((route, index) => {
     const routeType = routeTypeFor(route, index, picked);
+    const estimate = estimateFtttRoute(route.coordinates, rates, routeType, route.crossesWater);
+    if (route.accessAdded) {
+      estimate.considerations = [
+        ...estimate.considerations,
+        'Ada segmen dari koordinat tower ke titik jalan terdekat. Segmen itu masuk jarak dan hitungan engineering. Koordinat tower tidak diubah, dan segmen ini bukan survei lapangan.',
+      ];
+    }
     return {
       ...route,
       routeId: FTTT_ROUTE_STYLES[index].id,
       color: FTTT_ROUTE_STYLES[index].color,
       routeType,
       routeName: `${FTTT_ROUTE_STYLES[index].id} — ${routeTypeLabel(routeType)}`,
-      estimate: estimateFtttRoute(route.coordinates, rates, routeType, route.crossesWater),
+      estimate,
     };
   });
 }

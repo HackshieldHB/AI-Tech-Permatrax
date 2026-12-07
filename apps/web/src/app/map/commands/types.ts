@@ -44,6 +44,9 @@ export type AddNodeCommand = {
   refId: string;
   nodeType: CommandNodeType;
   coordinates: Coordinates2D;
+  /** Manual when omitted. Auto poles from a finished cable use AUTO. */
+  origin?: CommandOrigin;
+  properties?: Record<string, unknown>;
 };
 
 export type DeleteNodeCommand = {

@@ -78,8 +78,13 @@ export function isObjectScopedReference(text: string): boolean {
 
 export function isExplicitRankingUtterance(text: string): boolean {
   const m = normalizeId(text);
-  return /(top\s*\d*|terbesar|terkecil|tertinggi|terendah|teratas|ranking|paling besar|paling kecil|paling tinggi|paling rendah|paling banyak|urutkan|susun ulang|ketiganya|masing-masing|proporsional)/.test(
-    m,
+  return (
+    /(top\s*\d*|terbesar|terkecil|tertinggi|terendah|teratas|ranking|paling besar|paling kecil|paling tinggi|paling rendah|paling banyak|urutkan|susun ulang|ketiganya|masing-masing|proporsional)/.test(
+      m,
+    ) ||
+    /(bandingkan|dibanding).*(persen|persentase|rasio|penggunaan|jasa|material|realisasi)/.test(
+      m,
+    )
   );
 }
 
@@ -95,9 +100,9 @@ export function isFinanceInterpretationQuery(text: string): boolean {
       m,
     );
   const asksCondition =
-    /(bagaimana|gimana|kondisi|hubungan|interpretasi|bandingkan|dibanding|mana yang|lebih besar|selisih|berapa persen|terhadap)/.test(
+    /(bagaimana|gimana|hubungan|interpretasi|bandingkan|dibanding|mana yang|lebih besar|selisih|berapa persen|terhadap)/.test(
       m,
-    );
+    ) || /\bkondisi\s+(budget|realisasi)\b/.test(m);
   return hasMetric && (asksCondition || isObjectScopedReference(text));
 }
 
@@ -152,7 +157,9 @@ function detectAnalyticalRequestOn(text: string): AnalyticalRequest | null {
     extractFinanceCodes(text).length < 2 &&
     (isExplicitRankingUtterance(text) ||
       /\bsusun ulang\b/.test(m) ||
-      /(ketiganya|masing-masing|lima project tersebut)/.test(m) ||
+      /(ketiganya|masing-masing|lima project tersebut|project yang sama|tiga project|daftar yang sama|project tersebut)/.test(
+        m,
+      ) ||
       /\b(cari|tampilkan)\s+\d+/.test(m))
   ) {
     return null;

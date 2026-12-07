@@ -66,7 +66,8 @@ export function LegendPanel(props: LegendPanelProps) {
     return counts;
   }, [layers, topologyRendered, topoExportData]);
 
-  const hasObjects = Object.values(objectCounts).some((n) => n > 0);
+  const poleCount = topologyRendered ? (topoExportData?.polePoints?.length ?? 0) : 0;
+  const hasObjects = Object.values(objectCounts).some((n) => n > 0) || poleCount > 0;
   const OBJ_COLORS: Record<ObjType, string> = NETWORK_OBJECT_COLORS;
 
   return (
@@ -221,13 +222,40 @@ export function LegendPanel(props: LegendPanelProps) {
                                 flexShrink: 0,
                               }}
                             />
-                            <span style={{ fontSize: 12, color: '#374151' }}>{k}</span>
+                            <span style={{ fontSize: 12, color: '#374151' }}>
+                              {k === 'Homepass' &&
+                              topoExportData?.coverageReport &&
+                              objectCounts.Homepass !== topoExportData.coverageReport.totalHomepass
+                                ? 'Homepass peta'
+                                : k}
+                            </span>
                           </div>
                           <span style={{ fontSize: 12, fontWeight: 800, color: '#111' }}>
                             {objectCounts[k]}
                           </span>
                         </div>
                       ))}
+                  {poleCount > 0 && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        marginBottom: 3,
+                        background: '#F9FAFB',
+                      }}
+                    >
+                      <span style={{ fontSize: 12, color: '#374151' }}>Tiang</span>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: '#111' }}>{poleCount}</span>
+                    </div>
+                  )}
+                  {topologyRendered && topoExportData?.coverageReport && (
+                    <div style={{ fontSize: 10, color: '#6B7280', lineHeight: 1.4, marginTop: 4 }}>
+                      Homepass terhitung {topoExportData.coverageReport.totalHomepass}. Homepass peta menghitung titik yang tampil, termasuk layer impor.
+                    </div>
+                  )}
                 </div>
 
                 <div

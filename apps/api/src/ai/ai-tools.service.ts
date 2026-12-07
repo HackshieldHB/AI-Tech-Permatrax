@@ -33,6 +33,11 @@ import {
   meaningfulTokens,
   normalizeId,
   isZeroRealizationPopulationQuery,
+  isActiveStatusPhrase,
+  isResultSetScopedFollowUp,
+  isJasaPctRankingPhrase,
+  isMaterialPctRankingPhrase,
+  isRealizationPctRankingPhrase,
   type FinanceMetric,
   type FinanceRankingMetric,
 } from './ai-nlu';
@@ -447,7 +452,7 @@ export class AiToolsService {
         mode !== 'metric_aggregate' &&
         mode !== 'status_breakdown' &&
         !negatedActive) ||
-      (/\baktif\b|\bactive\b/.test(normalizeId(bareMessage)) &&
+      (isActiveStatusPhrase(bareMessage) &&
         !negatedActive &&
         !broaderScope &&
         !forceClosed &&
@@ -538,10 +543,22 @@ export class AiToolsService {
         detectPercentOperandPairs(bareMessage),
       );
     }
+    const sameSetMetricSwitch =
+      isResultSetScopedFollowUp(bareMessage) ||
+      isJasaPctRankingPhrase(bareMessage) ||
+      isMaterialPctRankingPhrase(bareMessage) ||
+      isRealizationPctRankingPhrase(bareMessage) ||
+      /(masing-masing|ketiganya|project yang sama|daftar yang sama)/.test(
+        normalizeId(bareMessage),
+      );
     if (
       compareCodes.length < 2 &&
       /(banding|dibanding)/.test(normalizeId(bareMessage)) &&
-      /(tadi|sebelumnya|barusan|yang ini)/.test(normalizeId(bareMessage))
+      /(tadi|sebelumnya|barusan|yang ini)/.test(normalizeId(bareMessage)) &&
+      !sameSetMetricSwitch &&
+      mode !== 'top_budget' &&
+      mode !== 'smallest' &&
+      mode !== 'ranking'
     ) {
       return {
         name: 'finance_analytics',
@@ -832,6 +849,9 @@ export class AiToolsService {
         !(
           /satu saja|ambil satu|hanya satu/.test(normalizeId(bareMessage))
         ) && (topN === 1 || /mana yang/.test(normalizeId(bareMessage))),
+        /(project yang sama|yang sama persis|tiga project yang sama|ketiganya|project tersebut|daftar yang sama|tiga project tadi)/.test(
+          normalizeId(bareMessage),
+        ),
       );
     }
 
@@ -1508,6 +1528,7 @@ export class AiToolsService {
     hierarchyLevel: 'SITE' | 'SEGMENT' | 'STANDALONE' | null,
     limit = 10,
     tieAware = false,
+    keepSameSet = false,
   ): Promise<ToolTrace> {
     const where: Prisma.FinanceProjectWhereInput = {
       ...baseWhere,
@@ -1590,12 +1611,21 @@ export class AiToolsService {
         sortValue = totalBudget > 0 ? realization / totalBudget : 0;
       } else if (rankingMetric === 'materialPct') {
         sortValue = materialBudget > 0 ? materialSpent / materialBudget : 0;
-      } else if (rankingMetric === 'jasaPct') {
-        sortValue = jasaBudget > 0 ? jasaSpent / jasaBudget : 0;
+      }       else if (rankingMetric === 'jasaPct') {
+        sortValue = jasaBudget > 0 ? jasaSpent / jasaBudget : Number.NaN;
       }
+      const pctEligible =
+        rankingMetric === 'realizationPct'
+          ? totalBudget > 0
+          : rankingMetric === 'materialPct'
+            ? materialBudget > 0
+            : rankingMetric === 'jasaPct'
+              ? jasaBudget > 0
+              : true;
       return {
         r,
         sortValue,
+        pctEligible,
         totalBudget,
         realization,
         remaining,
@@ -1606,23 +1636,47 @@ export class AiToolsService {
         overAmount,
       };
     });
-    scored.sort((a, b) =>
+    const constrainedSet = Array.isArray(
+      (where.code as { in?: string[] } | undefined)?.in,
+    );
+    const comparable = scored.filter((s) => s.pctEligible);
+    const undefinedPct = scored.filter((s) => !s.pctEligible);
+    comparable.sort((a, b) =>
       dir === 'desc' ? b.sortValue - a.sortValue : a.sortValue - b.sortValue,
     );
     const n = Math.max(1, Math.min(50, limit || 10));
-    let top = scored.slice(0, n);
-    if (tieAware && scored.length) {
-      const extreme = scored[0].sortValue;
+    const isPctMetric =
+      rankingMetric === 'realizationPct' ||
+      rankingMetric === 'materialPct' ||
+      rankingMetric === 'jasaPct';
+    let top = comparable.slice(0, n);
+    if (keepSameSet && constrainedSet) {
+      top = [...comparable, ...undefinedPct];
+    } else if (isPctMetric) {
+      top = comparable.slice(0, n);
+    } else if (constrainedSet) {
+      top = comparable.slice(0, n);
+    }
+    if (tieAware && comparable.length && !keepSameSet) {
+      const extreme = comparable[0].sortValue;
       const eps =
         rankingMetric === 'realizationPct' ||
         rankingMetric === 'materialPct' ||
         rankingMetric === 'jasaPct'
           ? 1e-6
           : 0.5;
-      const ties = scored.filter(
+      const ties = comparable.filter(
         (s) => Math.abs(Number(s.sortValue) - Number(extreme)) < eps,
       );
       if (ties.length > 1) top = ties;
+    }
+    if (top.length === 0) {
+      return {
+        name: 'finance_analytics',
+        ok: true,
+        summary:
+          'Belum ada Finance Project dengan penyebut budget yang valid untuk ranking persentase.',
+      };
     }
     const hierLabel = hierarchyLevel ? ` (${hierarchyLevel} saja)` : '';
     const metricLabel: Record<FinanceRankingMetric, string> = {
@@ -1637,16 +1691,25 @@ export class AiToolsService {
       overbudget: 'Over Budget',
     };
     const dirLabel = dir === 'desc' ? 'terbesar' : 'terkecil';
-    const tied = tieAware && top.length > 1;
+    const comparableTop = top.filter((s) => s.pctEligible);
     const isPct =
       rankingMetric === 'realizationPct' ||
       rankingMetric === 'materialPct' ||
       rankingMetric === 'jasaPct';
+    const tieRows = isPct ? comparableTop : top;
+    const tieEps = isPct ? 1e-6 : 0.5;
+    const tied =
+      tieRows.length > 1 &&
+      tieRows.every(
+        (s) => Math.abs(Number(s.sortValue) - Number(tieRows[0].sortValue)) < tieEps,
+      );
     const titleValue = isPct
-      ? formatPctId(top[0].sortValue * 100)
+      ? comparableTop.length
+        ? formatPctId(comparableTop[0].sortValue * 100)
+        : 'n/a'
       : fmtIdr(top[0].sortValue);
     const title = tied
-      ? `Ada ${top.length} project dengan ${metricLabel[rankingMetric]} paling ${dirLabel} yang sama, yaitu ${titleValue}${hierLabel}`
+      ? `Ada ${tieRows.length} project dengan ${metricLabel[rankingMetric]} paling ${dirLabel} yang sama, yaitu ${titleValue}${hierLabel}`
       : n === 1
         ? `Finance Project dengan ${metricLabel[rankingMetric]} paling ${dirLabel}${hierLabel}`
         : `Top ${n} Finance Project — ${metricLabel[rankingMetric]} ${dirLabel}${hierLabel}`;
@@ -1694,7 +1757,16 @@ export class AiToolsService {
     return {
       name: 'finance_analytics',
       ok: true,
-      summary: [title, ...lines, `Data per ${fmtDateId()}.`].join('\n'),
+      summary: [
+        title,
+        ...lines,
+        isPct && !keepSameSet && comparable.length < n
+          ? `Catatan: hanya ${comparable.length} project punya penyebut budget > Rp0, jadi ranking persentase dibatasi ke project yang bisa dibanding. Project dengan budget Rp0 tidak diisi ke Top-${n} sebagai n/a.`
+          : '',
+        `Data per ${fmtDateId()}.`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
       data: { rankingMetric, dir, limit: n, rows: top.map((t) => t.r) },
     };
   }

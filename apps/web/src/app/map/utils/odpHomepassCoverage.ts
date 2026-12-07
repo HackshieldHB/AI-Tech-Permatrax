@@ -416,6 +416,13 @@ export function summarizeCoverage(
   };
 }
 
+/** Covered / total, rounded to 2 decimals. Null when there is no homepass to divide by. */
+export function coveragePercent(covered: number, total: number): number | null {
+  if (!(total > 0) || covered < 0) return null;
+  const pct = Math.round((Math.min(covered, total) / total) * 10000) / 100;
+  return pct;
+}
+
 export function formatCoverageToast(
   report: CoverageReport,
   capacity: number,

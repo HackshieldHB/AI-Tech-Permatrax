@@ -63,6 +63,7 @@ import {
   isUnsupportedKnowledgeCausalQuery,
   isStockQuantityRankingQuery,
   splitChainedRankingQuery,
+  isPopulationRetentionOnly,
   isOperationalJudgmentFollowUp,
   buildEvidenceLimitedOperationalNote,
   isResultSetScopedFollowUp,
@@ -71,6 +72,9 @@ import {
   isAllMatchingPopulationQuery,
   isZeroRealizationPopulationQuery,
   isRealizationPctRankingPhrase,
+  isMaterialPctRankingPhrase,
+  isJasaPctRankingPhrase,
+  isCollectionPopulationQuery,
   isActiveObjectAttributeQuery,
   isObjectComparisonQuery,
   isIntraObjectPercentCompareQuery,
@@ -358,10 +362,15 @@ export class AiService {
       intent = 'data';
     }
     if (
-      (isModuleDataRankingQuery(text) || isRealizationPctRankingPhrase(text)) &&
+      (isModuleDataRankingQuery(text) ||
+        isRealizationPctRankingPhrase(text) ||
+        isMaterialPctRankingPhrase(text) ||
+        isJasaPctRankingPhrase(text) ||
+        isCollectionPopulationQuery(text) ||
+        isZeroRealizationPopulationQuery(text)) &&
       (intent === 'faq' || intent === 'howto' || intent === 'capability')
     ) {
-      intent = 'analytics';
+      intent = isCollectionPopulationQuery(text) ? 'data' : 'analytics';
     }
 
     // PAI-CSM-002: Conversation State follow-ups are always data — never Guide
@@ -492,6 +501,7 @@ export class AiService {
       !isFinanceFilterOnlyQuery(text) &&
       !isZeroRealizationPopulationQuery(text) &&
       !isAllMatchingPopulationQuery(text) &&
+      !isCollectionPopulationQuery(text) &&
       !isScopeResetQuery(text)
     ) {
       const snapshot = session.activeDatasetAnswer || lastAssistant;
@@ -1146,8 +1156,11 @@ export class AiService {
       knowledgeHit &&
       !isModuleDataRankingQuery(text) &&
       !isRealizationPctRankingPhrase(text) &&
+      !isMaterialPctRankingPhrase(text) &&
+      !isJasaPctRankingPhrase(text) &&
       !isFinanceFilterOnlyQuery(text) &&
-      !isZeroRealizationPopulationQuery(text)
+      !isZeroRealizationPopulationQuery(text) &&
+      !isCollectionPopulationQuery(text)
     ) {
       return reply(knowledgeHit.answer, {
         intent: 'faq',
@@ -2144,6 +2157,7 @@ export class AiService {
       chained &&
       hasUsefulTools &&
       toolNames.includes('finance_analytics') &&
+      !isPopulationRetentionOnly(chained.tail) &&
       !isOperationalJudgmentFollowUp(chained.tail)
     ) {
       const first = toolTraces.find(

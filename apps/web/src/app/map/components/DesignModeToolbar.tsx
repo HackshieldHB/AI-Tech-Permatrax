@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { useDesignStore } from '../../../store/useDesignStore';
 import { useCommandStore } from '../../../store/useCommandStore';
+import { undoDrawingAction } from '../utils/ftthGeometry';
 import type { ActiveTool } from '../../../store/useDesignStore';
 
 const NODE_OPTIONS: { value: ActiveTool; label: string }[] = [
@@ -72,19 +73,37 @@ const undoBtnStyle = (disabled: boolean): React.CSSProperties => ({
 export function DesignModeToolbar() {
   const {
     editMode, activeTool, setActiveTool, sketchMode, setSketchMode,
+    drawingEdgeCoords, drawingEdgeStartRef,
     sketchOpacity, setSketchOpacity, requestSketchTrash,
   } = useDesignStore();
   const appliedLen = useCommandStore((s) => s.applied.length);
   const undoneLen = useCommandStore((s) => s.undone.length);
   const isSaving = useCommandStore((s) => s.isSaving);
 
-  const canUndo = appliedLen > 0 && !isSaving;
+  const canUndo = (appliedLen > 0 || drawingEdgeCoords.length > 0 || drawingEdgeStartRef != null) && !isSaving;
   const canRedo = undoneLen > 0 && !isSaving;
+
+  const undoEdit = () => {
+    const state = useDesignStore.getState();
+    const action = undoDrawingAction(state.drawingEdgeCoords, state.drawingEdgeStartRef);
+    if (action.kind === 'vertex') {
+      state.setDrawingEdgeCoords(action.coords);
+      return;
+    }
+    if (action.kind === 'cancel-start') {
+      state.setDrawingEdgeStartRef(null);
+      return;
+    }
+    useCommandStore.getState().undo();
+  };
 
   // Keyboard shortcuts: Escape, Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z
   useEffect(() => {
     if (!editMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
       if (e.key === 'Escape') {
         setActiveTool(null);
         useDesignStore.getState().setSelectedFeatureRef(null);
@@ -93,7 +112,7 @@ export function DesignModeToolbar() {
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (e.key === 'z' && !e.shiftKey) {
           e.preventDefault();
-          useCommandStore.getState().undo();
+          undoEdit();
         } else if (e.key === 'y' || (e.key === 'z' && e.shiftKey) || (e.key === 'Z' && e.shiftKey)) {
           e.preventDefault();
           useCommandStore.getState().redo();
@@ -127,7 +146,7 @@ export function DesignModeToolbar() {
     >
       {/* ── Undo / Redo ── */}
       <button
-        onClick={() => useCommandStore.getState().undo()}
+        onClick={undoEdit}
         disabled={!canUndo}
         style={undoBtnStyle(!canUndo)}
         title="Undo (Ctrl+Z)"
