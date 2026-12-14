@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { apiPost } from '../lib/api';
 import type { ParsedExcelRow } from '../types/api.types';
+import { parseMasterRows, parsePotensialCbnRows } from './cleanListImportParse';
 
 interface Props {
   isOpen: boolean;
@@ -36,7 +37,11 @@ export function CleanListImportPanel({ isOpen, onClose, onSuccess }: Props) {
     setParseError(null);
     try {
       const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
-      const rows = selectedSheet === 'MASTER' ? parseMasterSheet(wb) : parsePotensialCBNSheet(wb);
+      const sheet = selectedSheet === 'MASTER'
+        ? sheetByName(wb, ['MASTER'])
+        : sheetByName(wb, ['POTENSIAL CBN', 'POTENSIAL_CBN']);
+      const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: null, raw: false });
+      const rows = selectedSheet === 'MASTER' ? parseMasterRows(raw) : parsePotensialCbnRows(raw);
       setParsedRows(rows);
       setStep(2);
     } catch (e) {
@@ -55,7 +60,10 @@ export function CleanListImportPanel({ isOpen, onClose, onSuccess }: Props) {
         fiberType,
       });
       setResult(res);
+      setParseError(null);
       setStep(4);
+    } catch (e) {
+      setParseError(e instanceof Error ? e.message : 'Import gagal');
     } finally {
       setIsProcessing(false);
     }
@@ -94,15 +102,21 @@ export function CleanListImportPanel({ isOpen, onClose, onSuccess }: Props) {
         {step === 3 && (
           <div className="space-y-3">
             <div className="border p-3 rounded">File: {file?.name}<br />Sheet: {selectedSheet}<br />ISP: {ispCustomer}<br />Fiber: {fiberType}<br />Total: {parsedRows.length}</div>
+            {parseError && <div className="text-red-600 text-sm">{parseError}</div>}
             <div className="flex gap-2">
               <button onClick={() => setStep(2)} className="px-3 py-2 border rounded">Kembali</button>
-              <button onClick={submitImport} disabled={isProcessing} className="px-3 py-2 bg-teal-500 text-white rounded">Import</button>
+              <button onClick={submitImport} disabled={isProcessing || parsedRows.length === 0} className="px-3 py-2 bg-teal-500 text-white rounded">Import</button>
             </div>
           </div>
         )}
         {step === 4 && result && (
           <div className="space-y-3">
             <div>{result.created} data baru, {result.skipped} diperbarui</div>
+            {(result.errors ?? []).length > 0 && (
+              <div className="text-red-600 text-sm space-y-1">
+                {(result.errors ?? []).slice(0, 8).map((error) => <div key={error}>{error}</div>)}
+              </div>
+            )}
             <button className="px-3 py-2 bg-teal-500 text-white rounded" onClick={() => { onSuccess({ created: result.created, skipped: result.skipped }); onClose(); }}>Tutup & Refresh</button>
           </div>
         )}
@@ -111,44 +125,9 @@ export function CleanListImportPanel({ isOpen, onClose, onSuccess }: Props) {
   );
 }
 
-function parseMasterSheet(workbook: XLSX.WorkBook): ParsedExcelRow[] {
-  const sheet = workbook.Sheets.MASTER;
-  if (!sheet) throw new Error('Sheet MASTER tidak ditemukan');
-  const raw = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: null, raw: false });
-  const header = raw[2] as string[];
-  const rows = raw.slice(3);
-  const idx = (k: string) => header.indexOf(k);
-  return rows
-    .filter((r) => r[idx('Site Name')] && r[idx('City')])
-    .map((r) => ({
-      siteName: String(r[idx('Site Name')]).trim(),
-      kotaKabupaten: String(r[idx('City')]).trim(),
-      kelurahan: String(r[idx('Site Name')]).trim(),
-      homepasCount: parseInt(String(r[idx('HP Plan')] || 0), 10) || 0,
-      actualHP: parseInt(String(r[idx('Actual HP')] || 0), 10) || undefined,
-      permitStatus: String(r[idx('Permit Status')] || '').trim() || undefined,
-      implStatus: String(r[idx('Implementation Status')] || '').trim() || undefined,
-      picPermit: String(r[idx('PIC Permit')] || '').trim() || undefined,
-      projectType: String(r[idx('Project Type')] || '').trim() || undefined,
-      sourceSheet: 'MASTER',
-    }));
-}
-
-function parsePotensialCBNSheet(workbook: XLSX.WorkBook): ParsedExcelRow[] {
-  const sheet = workbook.Sheets['POTENSIAL CBN'];
-  if (!sheet) throw new Error('Sheet POTENSIAL CBN tidak ditemukan');
-  const raw = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: null, raw: false });
-  return raw.slice(1).filter((r) => r?.[1] && r?.[9]).map((row) => ({
-    siteName: String(row[1]).trim(),
-    kotaKabupaten: String(row[9]).trim(),
-    kecamatan: String(row[10] || '').trim(),
-    kelurahan: String(row[11] || '').trim(),
-    rwCode: String(row[4] || '').trim() || undefined,
-    externalCode: String(row[4] || '').trim() || undefined,
-    homepasCount: parseInt(String(row[14] || 0), 10) || 0,
-    coordinates: String(row[12] || '').trim() || undefined,
-    hasExistingFiber: String(row[13] || '').toLowerCase() === 'covered',
-    projectType: 'POTENSIAL CBN',
-    sourceSheet: 'POTENSIAL_CBN',
-  }));
+function sheetByName(workbook: XLSX.WorkBook, names: string[]): XLSX.WorkSheet {
+  const wanted = new Set(names.map((name) => name.toLowerCase()));
+  const found = workbook.SheetNames.find((name) => wanted.has(name.trim().toLowerCase()));
+  if (!found) throw new Error(`Sheet ${names[0]} tidak ditemukan`);
+  return workbook.Sheets[found];
 }
