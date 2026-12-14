@@ -1,5 +1,6 @@
 import {
   distinctLngLats,
+  equipmentMoveFeatures,
   dropFocusParts,
   isContinuousRouteChain,
   joinRouteToEndpoints,
@@ -253,6 +254,12 @@ describe('equipment movement keeps one object and the far end', () => {
     const branch = reattachBranchEnd([olt, house], olt, road);
     expect(branch?.[0]).toEqual(road);
     expect(branch?.[1]).toEqual(house);
+  });
+
+  it('keeps the road when routing falls back and marks only the new hop as unvalidated', () => {
+    const parts = equipmentMoveFeatures([olt, road, odc], olt, moved, [moved, odc], { fallback: true });
+    expect(parts?.some((part) => part.straight)).toBe(true);
+    expect(parts?.find((part) => !part.straight)?.coordinates).toEqual([olt, road, odc]);
   });
 
   it('counts the moved equipment once when the old pin is updated to the same place', () => {

@@ -1,10 +1,13 @@
 import { useEffect } from 'react';
 import type { MutableRefObject } from 'react';
 import maplibregl from 'maplibre-gl';
+import { useCommandStore } from '../../../store/useCommandStore';
+import { useDesignStore } from '../../../store/useDesignStore';
 import {
   EDIT_MODE_PRESERVED_SOURCES,
   readGeoJsonSourceData,
   rememberEditBaseline,
+  rememberWorkingDesign,
   shouldRestoreOnEditExit,
   shouldRestoreSource,
 } from '../utils/editModeGeometry';
@@ -43,6 +46,14 @@ export function useDesignModeSync(params: {
       entries.push([id, data]);
     }
     rememberEditBaseline(entries);
+    const design = useDesignStore.getState();
+    rememberWorkingDesign({
+      designId: design.designId,
+      nodes: design.nodes,
+      edges: design.edges,
+      sketchTopology: design.sketchTopology,
+    });
+    useCommandStore.getState().noteSessionDesign(design.designId);
 
     return () => {
       const activeMap = mapRef.current;

@@ -26,7 +26,7 @@ import { MapTourOverlay } from './components/MapTourOverlay';
 import { SearchBar } from './components/SearchBar';
 import { useCommandStore } from '../../store/useCommandStore';
 import { useDesignStore } from '../../store/useDesignStore';
-import { clearEditDirty, hasUnsavedEdits, restoreRememberedBaseline } from './utils/editModeGeometry';
+import { clearEditDirty, hasUnsavedEdits, readWorkingDesignBaseline, restoreRememberedBaseline } from './utils/editModeGeometry';
 import {
   extractExistingFromDesignNodes,
   extractExistingFromKmzLayers,
@@ -72,13 +72,6 @@ function GisMapPage() {
     handleSearchInput,
     handleSearchSelect,
   } = useMapInstance({ mapRef, loadData, styleEpoch, setStyleEpoch });
-
-  const { uploadingKmz, handleKmzUpload, handleDeleteLayer, handleColorChange } = useKmzLayers({
-    mapRef,
-    layers,
-    setLayers,
-    styleEpoch,
-  });
 
   // GIS Issue 5: Point features dari layer KMZ yang ditandai "Titik Pelanggan"
   // dipakai sebagai homepass pada kalkulasi topologi (menggantikan bangunan OSM)
@@ -133,6 +126,14 @@ function GisMapPage() {
         odp: existingNetwork.odp,
       },
     });
+
+  const { uploadingKmz, handleKmzUpload, handleDeleteLayer, handleColorChange } = useKmzLayers({
+    mapRef,
+    layers,
+    setLayers,
+    styleEpoch,
+    topologyRendered,
+  });
 
   const {
     polygonMarkersRef,
@@ -239,11 +240,28 @@ function GisMapPage() {
         const source = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
         source?.setData(data as Parameters<maplibregl.GeoJSONSource['setData']>[0]);
       });
+      const baseline = readWorkingDesignBaseline();
+      if (baseline) {
+        useDesignStore.setState({
+          designId: baseline.designId,
+          nodes: baseline.nodes as never,
+          edges: baseline.edges as never,
+          sketchTopology: baseline.sketchTopology,
+          sketchMode: false,
+          drawingEdgeStartRef: null,
+          drawingEdgeCoords: [],
+        });
+        await useCommandStore.getState().discardUnsaved(baseline);
+      } else {
+        useCommandStore.getState().clearStacks();
+      }
     }
-    if (action === 'save') clearEditDirty();
+    if (action === 'save') {
+      clearEditDirty();
+      await useCommandStore.getState().flush({ interaction: 'edit-mode-exit' });
+      useCommandStore.getState().clearStacks();
+    }
     setEditExitPrompt(false);
-    await useCommandStore.getState().flush({ interaction: 'edit-mode-exit' });
-    useCommandStore.getState().clearStacks();
     setEditMode(false);
   };
 

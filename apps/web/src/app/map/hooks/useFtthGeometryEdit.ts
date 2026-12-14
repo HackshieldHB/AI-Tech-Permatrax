@@ -4,10 +4,12 @@ import maplibregl from 'maplibre-gl';
 import { toast } from 'sonner';
 import { API_BASE } from '../../../lib/api';
 import { useAuthStore } from '../../../store/authStore';
+import { useCommandStore } from '../../../store/useCommandStore';
 import { useDesignStore } from '../../../store/useDesignStore';
 import type { DesignStoreEdge } from '../../../store/useDesignStore';
 import { readGeoJsonSourceData, markEditDirty } from '../utils/editModeGeometry';
 import {
+  equipmentMoveFeatures,
   haversineMeters,
   isManualCableProperties,
   lineEndTouching,
@@ -17,6 +19,7 @@ import {
   retargetLineEnd,
   roadAccessPoint,
 } from '../utils/ftthGeometry';
+import { reconcilePlannedPoles } from '../utils/polePlacement';
 import type { LastRenderedGeometry } from './useTopologyRender';
 
 type LngLat = [number, number];
@@ -200,30 +203,36 @@ export function useFtthGeometryEdit(params: {
       if (changed) store.setSketchTopology({ type: 'FeatureCollection', features: next });
     };
 
+    const nearestNodeIds = (at: LngLat, nodeType: 'OLT' | 'ODC' | 'ODP') => {
+      const nodes = Object.entries(useDesignStore.getState().nodes).filter(([, node]) => node.type === nodeType);
+      const near = nodes.filter(([, node]) => haversineMeters(node.coordinates[1], node.coordinates[0], at[1], at[0]) <= 80);
+      if (near.length > 0) return near.map(([refId]) => refId);
+      if (nodeType !== 'OLT' && nodeType !== 'ODC' && nodes.length !== 1) return [];
+      const closest = nodes.sort(([, a], [, b]) =>
+        haversineMeters(a.coordinates[1], a.coordinates[0], at[1], at[0])
+        - haversineMeters(b.coordinates[1], b.coordinates[0], at[1], at[0]),
+      )[0];
+      return closest ? [closest[0]] : [];
+    };
+
     const moveDesignNode = (from: LngLat, to: LngLat, nodeType: 'OLT' | 'ODC' | 'ODP') => {
       const state = useDesignStore.getState();
-      let changed = false;
+      const ids = new Set(nearestNodeIds(from, nodeType));
+      if (ids.size === 0) return;
       const nodes = { ...state.nodes };
-      for (const [refId, node] of Object.entries(nodes)) {
-        if (node.type !== nodeType) continue;
-        if (haversineMeters(node.coordinates[1], node.coordinates[0], from[1], from[0]) > 80) continue;
-        nodes[refId] = { ...node, coordinates: [to[0], to[1]] };
-        changed = true;
-      }
-      if (changed) useDesignStore.setState({ nodes });
+      ids.forEach((refId) => {
+        nodes[refId] = { ...nodes[refId], coordinates: [to[0], to[1]] };
+      });
+      useDesignStore.setState({ nodes });
     };
 
     const removeDesignNode = (at: LngLat, nodeType: 'OLT' | 'ODC' | 'ODP') => {
       const state = useDesignStore.getState();
+      const ids = new Set(nearestNodeIds(at, nodeType));
+      if (ids.size === 0) return;
       const nodes = { ...state.nodes };
-      let changed = false;
-      for (const [refId, node] of Object.entries(nodes)) {
-        if (node.type !== nodeType) continue;
-        if (haversineMeters(node.coordinates[1], node.coordinates[0], at[1], at[0]) > 80) continue;
-        delete nodes[refId];
-        changed = true;
-      }
-      if (changed) useDesignStore.setState({ nodes });
+      ids.forEach((refId) => { delete nodes[refId]; });
+      useDesignStore.setState({ nodes });
     };
 
     const syncDesignEdges = async (
@@ -273,12 +282,7 @@ export function useFtthGeometryEdit(params: {
       nodeType?: 'OLT' | 'ODC' | 'ODP',
     ) => {
       const state = useDesignStore.getState();
-      const removedNodes = new Set(
-        Object.values(state.nodes)
-          .filter((node) => nodeType != null && node.type === nodeType)
-          .filter((node) => haversineMeters(node.coordinates[1], node.coordinates[0], at[1], at[0]) <= 80)
-          .map((node) => node.refId),
-      );
+      const removedNodes = new Set(nodeType ? nearestNodeIds(at, nodeType) : []);
       const edges = { ...state.edges };
       let changed = false;
       for (const [refId, edge] of Object.entries(edges)) {
@@ -324,9 +328,14 @@ export function useFtthGeometryEdit(params: {
       noteEdit();
     };
 
+    const feederCoordinates = () => {
+      const lines = readLines(readGeoJsonSourceData(map.getSource('topo-feeder')));
+      return (lines.find((line) => line.properties.isStraight !== true) ?? lines[0])?.coordinates ?? null;
+    };
+
     const showVertices = (kind: 'feeder' | 'distribution', index: number) => {
       clearVertexMarkers();
-      const feeder = asLine(readGeoJsonSourceData(map.getSource('topo-feeder')));
+      const feeder = feederCoordinates();
       const distribution = asLines(readGeoJsonSourceData(map.getSource('topo-distribution')));
       const line = kind === 'feeder' ? feeder : distribution[index];
       if (!line) return;
@@ -338,7 +347,7 @@ export function useFtthGeometryEdit(params: {
         const marker = new maplibregl.Marker({ element: el, draggable: true }).setLngLat(coordinates).addTo(map);
         marker.on('dragend', () => {
           const latest = kind === 'feeder'
-            ? asLine(readGeoJsonSourceData(map.getSource('topo-feeder')))
+            ? feederCoordinates()
             : asLines(readGeoJsonSourceData(map.getSource('topo-distribution')))[index];
           if (!latest) return;
           const ll = marker.getLngLat();
@@ -353,7 +362,7 @@ export function useFtthGeometryEdit(params: {
             const target = keyEvent.target as HTMLElement | null;
             if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
             const latest = kind === 'feeder'
-              ? asLine(readGeoJsonSourceData(map.getSource('topo-feeder')))
+              ? feederCoordinates()
               : asLines(readGeoJsonSourceData(map.getSource('topo-distribution')))[index];
             if (!latest || latest.length <= 2) return;
             keyEvent.preventDefault();
@@ -431,16 +440,19 @@ export function useFtthGeometryEdit(params: {
         showVertices('distribution', Math.max(0, segment));
       }
       if (tool !== 'delete') return;
-      if (!window.confirm(`Hapus jalur ${label} yang disorot? Peralatan tetap ada.`)) return;
+      if (!window.confirm(`Hapus jalur ${label} yang disorot? Tiang rencana yang hanya melayani jalur ini ikut terhapus. Homepass dan peralatan lain tetap ada.`)) return;
       if (layer === 'topo-feeder-line' || layer === 'topo-feeder-line-straight') {
+        const removedFeeder = readLines(readGeoJsonSourceData(map.getSource('topo-feeder'))).map((line) => line.coordinates);
         writeLineSource('topo-feeder', [], true);
         patchRenderedGeometry({ feederCoords: [] });
+        dropObsoletePoles(removedFeeder.length > 0 ? removedFeeder : [coordinates]);
       } else if (layer === 'topo-dist-line' || layer === 'topo-dist-line-straight') {
         const segment = Number(feature?.properties?.segmentIndex);
         const kept = readLines(readGeoJsonSourceData(map.getSource('topo-distribution')))
           .filter((line) => Number(line.properties.segmentIndex) !== segment);
         writeLineSource('topo-distribution', kept, false);
         patchRenderedGeometry({ distRoutes: kept.map((line) => line.coordinates) });
+        dropObsoletePoles([coordinates]);
       } else if (layer === 'sketch-static-line') {
         const store = useDesignStore.getState();
         const features = store.sketchTopology?.features ?? [];
@@ -451,6 +463,7 @@ export function useFtthGeometryEdit(params: {
           return JSON.stringify(item.geometry?.coordinates ?? []) !== clickedLine;
         });
         store.setSketchTopology({ type: 'FeatureCollection', features: kept });
+        dropObsoletePoles([coordinates]);
       } else if (layer.startsWith('topo-drop')) {
         const cableId = feature?.properties?.cableId == null ? '' : String(feature.properties.cableId);
         const clickedLine = JSON.stringify(coordinates);
@@ -464,6 +477,7 @@ export function useFtthGeometryEdit(params: {
           dropCorridor: kept.filter((line) => line.properties.role === 'corridor').map((line) => line.coordinates),
           dropBranches: kept.filter((line) => line.properties.role === 'branch').map((line) => line.coordinates),
         });
+        dropObsoletePoles([coordinates]);
         const focus = map.getSource('topo-drop-focus') as maplibregl.GeoJSONSource | undefined;
         focus?.setData({ type: 'FeatureCollection', features: [] });
       }
@@ -519,11 +533,13 @@ export function useFtthGeometryEdit(params: {
         const where: LngLat = [at.lng, at.lat];
         removeDesignEdges(where, ['FEEDER'], 'OLT');
         removeDesignNode(where, 'OLT');
+        const removedFeeder = readLines(readGeoJsonSourceData(map.getSource('topo-feeder'))).map((line) => line.coordinates);
         writeLineSource('topo-feeder', [], true);
         const backboneSource = map.getSource('topo-backbone') as maplibregl.GeoJSONSource | undefined;
         backboneSource?.setData({ type: 'FeatureCollection', features: [] });
         removeSketchTouching(where, 'FEEDER');
         patchRenderedGeometry({ feederCoords: [], oltCoords: null });
+        dropObsoletePoles(removedFeeder);
         marker.remove();
         noteEdit();
       });
@@ -569,6 +585,62 @@ export function useFtthGeometryEdit(params: {
       });
     };
 
+    const retainedCableLines = (): LngLat[][] => {
+      const sketch = (useDesignStore.getState().sketchTopology?.features ?? []) as Array<{
+        geometry?: { type?: string; coordinates?: LngLat[] };
+      }>;
+      return [
+        ...readLines(readGeoJsonSourceData(map.getSource('topo-feeder'))).map((line) => line.coordinates),
+        ...readLines(readGeoJsonSourceData(map.getSource('topo-distribution'))).map((line) => line.coordinates),
+        ...readLines(readGeoJsonSourceData(map.getSource('topo-drop'))).map((line) => line.coordinates),
+        ...sketch.flatMap((feature) => (
+          feature.geometry?.type === 'LineString' && Array.isArray(feature.geometry.coordinates)
+            ? [feature.geometry.coordinates]
+            : []
+        )),
+      ];
+    };
+
+    const dropObsoletePoles = (deletedLines: LngLat[][]) => {
+      if (deletedLines.length === 0) return;
+      const retained = retainedCableLines();
+      const current = readPoints(readGeoJsonSourceData(map.getSource('topo-tiang')));
+      const keptCoordinates = reconcilePlannedPoles(
+        current.map((point) => point.coordinates),
+        deletedLines,
+        retained,
+      );
+      const kept = current.filter((point) => keptCoordinates.some(
+        (keptPoint) => haversineMeters(point.coordinates[1], point.coordinates[0], keptPoint[1], keptPoint[0]) < 1,
+      ));
+      if (kept.length !== current.length) writePointSource('topo-tiang', kept, false);
+      equipmentMarkersRef.current = equipmentMarkersRef.current.filter((marker) => {
+        if (marker.getElement().dataset.plannedPole !== '1') return true;
+        const at = marker.getLngLat();
+        const remains = keptCoordinates.some(
+          (point) => haversineMeters(at.lat, at.lng, point[1], point[0]) < 1,
+        );
+        if (!remains) marker.remove();
+        return remains;
+      });
+      const nodes = useDesignStore.getState().nodes;
+      for (const node of Object.values(nodes)) {
+        if (node.type !== 'POLE' || (node.origin !== 'AUTO' && !node.properties.autoPoleFor)) continue;
+        const stillNeeded = reconcilePlannedPoles([node.coordinates], deletedLines, retained);
+        if (stillNeeded.length > 0) continue;
+        const connected = Object.values(useDesignStore.getState().edges).filter(
+          (edge) => edge.fromRef === node.refId || edge.toRef === node.refId,
+        );
+        useCommandStore.getState().dispatch({
+          type: 'DeleteNode',
+          refId: node.refId,
+          removedNode: node,
+          removedEdges: connected,
+        });
+      }
+      noteEdit();
+    };
+
     const moveConnectedLines = async (
       from: LngLat,
       to: LngLat,
@@ -592,29 +664,29 @@ export function useFtthGeometryEdit(params: {
           }
           const manual = isManualCableProperties(line.properties);
           const reach = forced ? Number.POSITIVE_INFINITY : 80;
-          if (manual) {
-            const moved = retargetLineEnd(line.coordinates, from, to, reach);
-            next.push(moved ? { ...line, coordinates: moved } : line);
-            changed = changed || moved != null;
-            continue;
-          }
           const far = touch === 'start' ? line.coordinates[line.coordinates.length - 1] : line.coordinates[0];
-          const routed = await footRoute(to, far);
-          const reconciled = reconcileMovedLine(line.coordinates, from, to, routed.coordinates, { fallback: routed.fallback, maxMeters: reach });
-          if (!reconciled) {
+          const routed = manual ? null : await footRoute(to, far);
+          const parts = equipmentMoveFeatures(line.coordinates, from, to, routed?.coordinates ?? null, {
+            manual,
+            fallback: routed?.fallback === true,
+            maxMeters: reach,
+          });
+          if (!parts) {
             next.push(line);
             continue;
           }
           changed = true;
-          fallback = fallback || reconciled.fallback;
-          next.push({
-            ...line,
-            coordinates: reconciled.coordinates,
-            properties: {
-              ...line.properties,
-              isStraight: reconciled.fallback,
-              fallback: reconciled.fallback ? 1 : 0,
-            },
+          fallback = fallback || parts.some((part) => part.straight);
+          parts.forEach((part) => {
+            next.push({
+              ...line,
+              coordinates: part.coordinates,
+              properties: {
+                ...line.properties,
+                isStraight: part.straight,
+                fallback: part.straight ? 1 : 0,
+              },
+            });
           });
         }
         if (sourceId === 'topo-drop') {
@@ -636,7 +708,7 @@ export function useFtthGeometryEdit(params: {
           }
         }
         if (!changed) continue;
-        writeLineSource(sourceId, next, sourceId === 'topo-feeder');
+        writeLineSource(sourceId, next, false);
         if (sourceId === 'topo-feeder') patchRenderedGeometry({ feederCoords: next[0]?.coordinates ?? [] });
         if (sourceId === 'topo-distribution') patchRenderedGeometry({ distRoutes: next.map((line) => line.coordinates) });
         if (sourceId === 'topo-drop') {
@@ -682,6 +754,7 @@ export function useFtthGeometryEdit(params: {
         el.title = label;
         const size = label === 'Tiang' ? 8 : 16;
         el.style.cssText = `width:${size}px;height:${size}px;border-radius:50%;background:${color(index)};border:2px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.35);cursor:grab;`;
+        if (label === 'Tiang') el.dataset.plannedPole = '1';
         const marker = new maplibregl.Marker({ element: el, draggable: true }).setLngLat(point.coordinates).addTo(map);
         let origin: LngLat = [point.coordinates[0], point.coordinates[1]];
         let moveChain = Promise.resolve();
@@ -738,9 +811,14 @@ export function useFtthGeometryEdit(params: {
         if (!window.confirm('Hapus ODC beserta feeder dan distribusi yang terhubung?')) return false;
         removeDesignEdges(at, ['FEEDER', 'DISTRIBUTION'], 'ODC');
         removeDesignNode(at, 'ODC');
+        const removedCables = [
+          ...readLines(readGeoJsonSourceData(map.getSource('topo-feeder'))).map((line) => line.coordinates),
+          ...readLines(readGeoJsonSourceData(map.getSource('topo-distribution'))).map((line) => line.coordinates),
+        ];
         writeLineSource('topo-feeder', [], true);
         writeLineSource('topo-distribution', [], false);
         patchRenderedGeometry({ feederCoords: [], distRoutes: [], odcCoords: null });
+        dropObsoletePoles(removedCables);
         removeSketchTouching(at, 'FEEDER');
         removeSketchTouching(at, 'DISTRIBUTION');
         return true;

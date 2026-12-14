@@ -360,17 +360,22 @@ export function useDesignModeMarkers(params: {
         }
       }
       
+      const topologyOwns = (nodeType: string) =>
+        topologyRendered && (nodeType === 'OLT' || nodeType === 'ODC' || nodeType === 'ODP');
+
       // ADD: nodes in state but not in markersRef
       for (const [refId, node] of Object.entries(state.nodes)) {
+        if (topologyOwns(node.type)) continue;
         if (markersRef.current[refId]) continue;
         markersRef.current[refId] = editMode
           ? createDraggableMarker(map, refId, node.coordinates, node.type, dragStartCoordsRef)
           : createReadOnlyMarker(map, node.coordinates, node.type);
       }
       
-      // REMOVE: markers without corresponding node
+      // REMOVE: markers without corresponding node, and equipment the topology already draws
       for (const refId of Object.keys(markersRef.current)) {
-        if (!state.nodes[refId]) {
+        const node = state.nodes[refId];
+        if (!node || topologyOwns(node.type)) {
           markersRef.current[refId]!.remove();
           delete markersRef.current[refId];
         }
@@ -467,7 +472,7 @@ export function useDesignModeMarkers(params: {
         }
       });
     };
-  }, [editMode, forceShowMarkers, mapRef]);
+  }, [editMode, forceShowMarkers, mapRef, topologyRendered]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -534,10 +539,15 @@ export function useDesignModeMarkers(params: {
       });
     }
 
+    const visibleEdges = () => Object.values(useDesignStore.getState().edges).filter((edge) => {
+      const calculated = edge.origin !== 'MANUAL' && (edge.type === 'FEEDER' || edge.type === 'DISTRIBUTION' || edge.type === 'DROP');
+      return !(calculated && map.getSource('topo-feeder'));
+    });
+
     const syncEdges = () => {
       const source = map.getSource(DRAFT_SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
       if (!source) return;
-      const features = Object.values(useDesignStore.getState().edges).map((edge) => ({
+      const features = visibleEdges().map((edge) => ({
         type: 'Feature' as const,
         properties: { id: edge.refId, type: edge.type, ...edge.properties },
         geometry: {
@@ -554,7 +564,10 @@ export function useDesignModeMarkers(params: {
       const source = map.getSource(DRAFT_SOURCE_ID) as maplibregl.GeoJSONSource;
       if (!source) return;
 
-      const features = Object.values(state.edges).map(edge => ({
+      const features = Object.values(state.edges).filter((edge) => {
+        const calculated = edge.origin !== 'MANUAL' && (edge.type === 'FEEDER' || edge.type === 'DISTRIBUTION' || edge.type === 'DROP');
+        return !(calculated && map.getSource('topo-feeder'));
+      }).map(edge => ({
         type: 'Feature' as const,
         properties: { id: edge.refId, type: edge.type, ...edge.properties },
         geometry: {
@@ -648,7 +661,7 @@ export function useDesignModeMarkers(params: {
     cleanup = () => {
       map.off('mousemove', onMouseMove);
       map.off('dblclick', onDblClick);
-      if (editMode) map.doubleClickZoom.enable();
+      if (editMode && !useDesignStore.getState().sketchMode) map.doubleClickZoom.enable();
       unsubscribeEdges();
       if (map.getLayer(GHOST_LAYER_ID)) map.removeLayer(GHOST_LAYER_ID);
       if (map.getSource(GHOST_SOURCE_ID)) map.removeSource(GHOST_SOURCE_ID);

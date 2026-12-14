@@ -24,6 +24,8 @@ describe('edgeLogic: Edge Finalization', () => {
     calcInputs: null,
     baseTopology: null,
     sketchMode: false,
+    sketchTrashTick: 0,
+    requestSketchTrash: () => {},
     sketchTopology: { type: 'FeatureCollection', features: [] },
     sketchOpacity: 1,
     selectedNodeIds: new Set<string>(),

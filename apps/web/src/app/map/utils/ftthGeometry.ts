@@ -164,6 +164,53 @@ export function reconcileMovedLine(
   return { coordinates: joined.coordinates, fallback: options?.fallback === true || routed.length <= 2 };
 }
 
+/**
+ * Move a connected cable without drawing the old road as a new shortcut.
+ * A failed road route keeps the existing line and adds a dashed hop to the equipment.
+ * A successful route that still needs a long join keeps that join dashed too.
+ */
+export function equipmentMoveFeatures(
+  line: LngLat[],
+  from: LngLat,
+  to: LngLat,
+  routed: LngLat[] | null,
+  options?: { fallback?: boolean; manual?: boolean; maxMeters?: number },
+): Array<{ coordinates: LngLat[]; straight: boolean }> | null {
+  const maxMeters = options?.maxMeters ?? 80;
+  if (!lineEndTouching(line, from, maxMeters)) return null;
+  if (options?.manual || !routed || routed.length < 2) {
+    const moved = retargetLineEnd(line, from, to, maxMeters);
+    return moved ? [{ coordinates: moved, straight: false }] : null;
+  }
+  if (options.fallback) {
+    const touch = lineEndTouching(line, from, maxMeters);
+    const oldEnd = touch === 'start' ? line[0] : line[line.length - 1];
+    const kept = line.map((point) => [point[0], point[1]] as LngLat);
+    if (gapM(oldEnd, to) <= 1) return [{ coordinates: kept, straight: false }];
+    return [
+      { coordinates: kept, straight: false },
+      { coordinates: [[to[0], to[1]], [oldEnd[0], oldEnd[1]]], straight: true },
+    ];
+  }
+  const reconciled = reconcileMovedLine(line, from, to, routed, { fallback: false, maxMeters });
+  if (!reconciled) return null;
+  const coords = reconciled.coordinates;
+  if (coords.length >= 3 && gapM(coords[0], to) <= 1 && gapM(coords[0], coords[1]) > maxMeters) {
+    return [
+      { coordinates: coords.slice(1), straight: false },
+      { coordinates: [coords[0], coords[1]], straight: true },
+    ];
+  }
+  const last = coords.length - 1;
+  if (coords.length >= 3 && gapM(coords[last], to) <= 1 && gapM(coords[last], coords[last - 1]) > maxMeters) {
+    return [
+      { coordinates: coords.slice(0, last), straight: false },
+      { coordinates: [coords[last - 1], coords[last]], straight: true },
+    ];
+  }
+  return [{ coordinates: coords, straight: false }];
+}
+
 /** Keep the homepass coordinate. Move only the end that was on the old equipment or road access. */
 export function reattachBranchEnd(branch: LngLat[], from: LngLat, access: LngLat, maxMeters = 80): LngLat[] | null {
   const touch = lineEndTouching(branch, from, maxMeters);
