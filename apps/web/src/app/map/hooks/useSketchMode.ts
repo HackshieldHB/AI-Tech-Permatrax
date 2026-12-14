@@ -8,6 +8,22 @@ import * as turf from '@turf/turf';
 import { toast } from 'sonner';
 import { polesAlongLine } from '../utils/polePlacement';
 import { markEditDirty } from '../utils/editModeGeometry';
+import { isDoubleClickFinish } from '../utils/sketchFinish';
+
+const baseLineMode = MapboxDraw.modes.draw_line_string as MapboxDraw.DrawCustomMode & {
+  clickAnywhere: (this: { map?: maplibregl.Map; changeMode: (mode: string, options?: object) => void }, state: { currentVertexPosition: number; line: { id: string; coordinates: number[][] } }, event: { point: { x: number; y: number } }) => void;
+};
+
+const finishableLineMode = {
+  ...baseLineMode,
+  clickAnywhere(this: { map?: maplibregl.Map; changeMode: (mode: string, options?: object) => void }, state: { currentVertexPosition: number; line: { id: string; coordinates: number[][] } }, event: { point: { x: number; y: number } }) {
+    const previous = state.line.coordinates[state.currentVertexPosition - 1] as [number, number] | undefined;
+    if (this.map && isDoubleClickFinish(previous, event.point, (lng, lat) => this.map!.project([lng, lat]))) {
+      return this.changeMode('simple_select', { featureIds: [state.line.id] });
+    }
+    return baseLineMode.clickAnywhere.call(this, state, event);
+  },
+} as MapboxDraw.DrawCustomMode;
 
 export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
   const drawRef = useRef<MapboxDraw | null>(null);
@@ -71,6 +87,10 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
             trash: true
           },
           defaultMode: 'draw_line_string',
+          modes: {
+            ...MapboxDraw.modes,
+            draw_line_string: finishableLineMode,
+          },
           styles: [
             // Line (Proposed Trenching): Solid Green
             {
@@ -186,7 +206,6 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
         }
         updateStore();
         markEditDirty();
-        try { drawRef.current?.changeMode('draw_line_string'); } catch { /* draw control may already be closing */ }
         try {
           let added = 0;
           for (const feature of event.features ?? []) {
@@ -220,8 +239,18 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
         } catch {
           toast.error('Jalur sketch tersimpan, tetapi tiang otomatis gagal dibuat');
         }
+        // Double-click completion ends this drawing session. Another cable starts only when Sketch is activated again.
+        useDesignStore.getState().setSketchMode(false);
       };
 
+      const finishOnDoubleClick = (event: maplibregl.MapMouseEvent) => {
+        if (drawRef.current?.getMode() !== 'draw_line_string') return;
+        event.preventDefault();
+        try { drawRef.current.changeMode('simple_select'); } catch { /* the click already finished the line */ }
+      };
+
+      map.doubleClickZoom.disable();
+      map.on('dblclick', finishOnDoubleClick);
       map.on('draw.create', onDrawCreate);
       map.on('draw.delete', updateStore);
       map.on('draw.update', updateStore);
@@ -230,9 +259,11 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
       // called map.off with a fresh arrow fn (no-op), leaving stale listeners
       // whose closures re-added deleted features to the store.
       return () => {
+        map.off('dblclick', finishOnDoubleClick);
         map.off('draw.create', onDrawCreate);
         map.off('draw.delete', updateStore);
         map.off('draw.update', updateStore);
+        if (useDesignStore.getState().editMode) map.doubleClickZoom.disable();
       };
     } else {
       // Teardown when exiting Sketch Mode
@@ -241,6 +272,7 @@ export function useSketchMode(map: maplibregl.Map | null, poleSpacing = 50) {
         // control, so deletions done via trash are never resurrected when
         // sketch mode is re-entered.
         try {
+          if (drawRef.current.getMode() === 'draw_line_string') drawRef.current.trash();
           const current = drawRef.current.getAll();
           const storedCount = useDesignStore.getState().sketchTopology?.features?.length ?? 0;
           const currentCount = current?.features?.length ?? 0;

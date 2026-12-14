@@ -66,7 +66,11 @@ describe('CleanListService', () => { // NEW: clean list suite
       prisma.$transaction.mockResolvedValue([[], 0]);
       await service.findAll({ page: 1, limit: 10, sortOrder: 'desc', search: 'rw-a' } as any);
       const where = prisma.cleanList.findMany.mock.calls[0][0].where;
-      expect(where.OR).toHaveLength(3);
+      expect(where.OR).toEqual(expect.arrayContaining([
+        { siteName: { contains: 'rw-a', mode: 'insensitive' } },
+        { kotaKabupaten: { contains: 'rw-a', mode: 'insensitive' } },
+      ]));
+      expect(where.OR).toHaveLength(5);
     });
 
     it('returns empty data array (not error) when no results', async () => { // NEW: empty list behavior
@@ -149,6 +153,40 @@ describe('CleanListService', () => { // NEW: clean list suite
         rows: [{ rwCode: 'RW01', kelurahan: 'A', kecamatan: 'B', kotaKabupaten: 'C', homepasCount: 10 }],
       } as any, 'gm-1');
       expect(result).toEqual({ created: 1, skipped: 0, total: 1 });
+    });
+  });
+
+  describe('bulkImportFromExcel', () => {
+    const row = {
+      siteName: 'Cluster A',
+      kotaKabupaten: 'Jakarta',
+      homepasCount: 1234,
+      sourceSheet: 'MASTER' as const,
+    };
+
+    it('updates city and fiber type without clearing existing fiber', async () => {
+      const update = jest.fn().mockResolvedValue({});
+      prisma.$transaction.mockImplementation(async (cb: any) => cb({
+        cleanList: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'old',
+            siteName: 'Cluster A',
+            kelurahan: 'Cluster A',
+            kecamatan: '',
+            hasExistingFiber: true,
+          }),
+          update,
+          create: jest.fn(),
+        },
+      }));
+      const result = await service.bulkImportFromExcel([row], 'user-1', 'FiberStar', 'FTTT' as any);
+      expect(result).toEqual({ created: 0, skipped: 1, errors: [] });
+      const data = update.mock.calls[0][0].data;
+      expect(data.kotaKabupaten).toBe('Jakarta');
+      expect(data.fiberType).toBe('FTTT');
+      expect(data.homepasCount).toBe(1234);
+      expect(data.kelurahan).toBe('');
+      expect(data.hasExistingFiber).toBeUndefined();
     });
   });
 

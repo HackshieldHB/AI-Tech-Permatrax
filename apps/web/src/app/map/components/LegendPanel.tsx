@@ -58,7 +58,9 @@ export function LegendPanel(props: LegendPanelProps) {
           );
           if (!t) return;
           if ((t === 'OLT' || t === 'ODC' || t === 'ODP') && geometry?.type === 'Point' && Array.isArray(geometry.coordinates)) {
-            equipment[t].push([Number(geometry.coordinates[0]), Number(geometry.coordinates[1])]);
+            if (!topologyRendered) {
+              equipment[t].push([Number(geometry.coordinates[0]), Number(geometry.coordinates[1])]);
+            }
             return;
           }
           counts[t] += 1;
@@ -74,6 +76,7 @@ export function LegendPanel(props: LegendPanelProps) {
       counts.Kabel += topoExportData.distRoutes?.length ?? 0;
     }
     for (const node of Object.values(designNodes)) {
+      if (topologyRendered && (node.type === 'OLT' || node.type === 'ODC' || node.type === 'ODP')) continue;
       if (node.type === 'OLT' || node.type === 'ODC' || node.type === 'ODP') {
         equipment[node.type].push(node.coordinates);
       }

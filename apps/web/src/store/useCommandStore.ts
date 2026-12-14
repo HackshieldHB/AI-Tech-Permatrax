@@ -14,6 +14,8 @@ let patchImpl: ApiPatchFn = apiPatch;
 let postImpl: ApiPostFn = apiPost;
 let deleteImpl: ApiDeleteFn = apiDelete;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let sessionDesignId: string | null = null;
+let flushedSession: Command[] = [];
 
 /** Controls UX toasts for flush (debounced auto-save stays quiet). */
 export type FlushInteraction = 'toolbar-save' | 'panel-refresh' | 'edit-mode-exit' | 'debounced-auto';
@@ -29,6 +31,13 @@ export interface CommandStoreState {
   redo: () => void;
   flush: (opts?: { interaction?: FlushInteraction }) => Promise<void>;
   clearStacks: () => void;
+  noteSessionDesign: (designId: string | null) => void;
+  discardUnsaved: (baseline: {
+    designId: string | null;
+    nodes: Record<string, any>;
+    edges: Record<string, any>;
+    sketchTopology: unknown;
+  }) => Promise<void>;
 }
 
 function commandKey(cmd: Command): string {
@@ -395,6 +404,7 @@ export const useCommandStore = create<CommandStoreState>()((set, get) => ({
             nextInFlight.delete(refId);
             return { inFlight: nextInFlight };
           });
+          flushedSession.push(...seq);
 
         } catch (error: any) {
           const errorData = error.response?.data || error;
@@ -452,6 +462,10 @@ export const useCommandStore = create<CommandStoreState>()((set, get) => ({
       });
       toast.success('Desain berhasil disimpan', { id: toastId });
 
+      sessionDesignId = currentDesignId;
+      if (interaction === 'edit-mode-exit' || interaction === 'toolbar-save') {
+        flushedSession = [];
+      }
       // FIX: Clear designId after successful save so next Simpan creates a NEW record
       useDesignStore.setState({ designId: null });
 
@@ -473,6 +487,81 @@ export const useCommandStore = create<CommandStoreState>()((set, get) => ({
       pendingPersist: [],
       inFlight: new Set<string>(),
     });
+  },
+
+  noteSessionDesign: (designId) => {
+    sessionDesignId = designId;
+    flushedSession = [];
+  },
+
+  discardUnsaved: async (baseline) => {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = null;
+    const session = flushedSession.splice(0);
+    const designId = sessionDesignId || baseline.designId;
+    set({
+      applied: [],
+      undone: [],
+      pendingPersist: [],
+      inFlight: new Set<string>(),
+      isSaving: false,
+    });
+    if (!designId) return;
+    for (const cmd of session) {
+      try {
+        if (cmd.type === 'AddNode' && !baseline.nodes[cmd.refId]) {
+          await deleteImpl(`/design/${designId}/nodes/${cmd.refId}`);
+        } else if (cmd.type === 'AddEdge' && !baseline.edges[cmd.refId]) {
+          await deleteImpl(`/design/${designId}/edges/${cmd.refId}`);
+        } else if (cmd.type === 'MoveNode' && baseline.nodes[cmd.refId]?.coordinates) {
+          await patchImpl(`/design/${designId}/nodes/${cmd.refId}`, {
+            coordinates: baseline.nodes[cmd.refId].coordinates,
+          });
+        } else if (cmd.type === 'DeleteNode' && baseline.nodes[cmd.refId]) {
+          const node = baseline.nodes[cmd.refId];
+          await postImpl(`/design/${designId}/nodes`, {
+            refId: cmd.refId,
+            type: node.type,
+            origin: node.origin ?? 'MANUAL',
+            coordinates: node.coordinates,
+            properties: node.properties ?? {},
+          });
+          for (const edge of cmd.removedEdges) {
+            await postImpl(`/design/${designId}/edges`, {
+              refId: edge.refId,
+              fromRef: edge.fromRef,
+              toRef: edge.toRef,
+              type: edge.type,
+              origin: edge.origin ?? 'MANUAL',
+              coordinates: edge.coordinates,
+              properties: edge.properties ?? {},
+              length_m: 1,
+              route_source: 'manual',
+            });
+          }
+        } else if (cmd.type === 'DeleteEdge' && baseline.edges[cmd.refId]) {
+          const edge = cmd.removedEdge;
+          await postImpl(`/design/${designId}/edges`, {
+            refId: edge.refId,
+            fromRef: edge.fromRef,
+            toRef: edge.toRef,
+            type: edge.type,
+            origin: edge.origin ?? 'MANUAL',
+            coordinates: edge.coordinates,
+            properties: edge.properties ?? {},
+            length_m: 1,
+            route_source: 'manual',
+          });
+        }
+      } catch {
+        /* The command may not have reached the server. */
+      }
+    }
+    try {
+      await patchImpl(`/design/${designId}`, { sketchTopology: baseline.sketchTopology });
+    } catch {
+      /* Local rollback still stands when the draft update fails. */
+    }
   },
 }));
 

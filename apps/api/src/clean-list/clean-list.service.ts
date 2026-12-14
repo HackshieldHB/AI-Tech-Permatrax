@@ -41,6 +41,8 @@ export class CleanListService {
         { rwCode:    { contains: q, mode: 'insensitive' } },
         { kelurahan: { contains: q, mode: 'insensitive' } },
         { kecamatan: { contains: q, mode: 'insensitive' } },
+        { siteName:  { contains: q, mode: 'insensitive' } },
+        { kotaKabupaten: { contains: q, mode: 'insensitive' } },
       ];
     }
 
@@ -264,53 +266,38 @@ export class CleanListService {
         for (const row of batch) {
           try {
             const rwCode = row.rwCode || this.parseRwCode(row.siteName) || row.siteName.substring(0, 50);
-            const existing = await tx.cleanList.findFirst({
-              where: { rwCode, kelurahan: row.kelurahan || '', ispCustomer },
+            let existing = await tx.cleanList.findFirst({
+              where: { ispCustomer, siteName: row.siteName, kotaKabupaten: row.kotaKabupaten },
             });
+            if (!existing && row.kelurahan) {
+              existing = await tx.cleanList.findFirst({
+                where: { ispCustomer, rwCode, kelurahan: row.kelurahan },
+              });
+            }
+            const shared = this.excelFields(row);
             if (existing) {
+              const kelurahanWasSiteName = !row.kelurahan
+                && existing.kelurahan === row.siteName
+                && !existing.kecamatan;
+              const kelurahan = row.kelurahan || (kelurahanWasSiteName ? '' : undefined);
               await tx.cleanList.update({
                 where: { id: existing.id },
                 data: {
-                  siteName: row.siteName,
-                  homepasCount: row.homepasCount,
-                  actualHP: row.actualHP,
-                  hpHldApproved: row.hpHldApproved,
-                  permitStatus: row.permitStatus,
-                  implStatus: row.implStatus,
-                  picPermit: row.picPermit,
-                  projectType: row.projectType,
-                  coordinates: row.coordinates,
-                  hasExistingFiber: row.hasExistingFiber ?? false,
-                  remark: row.remark,
-                  sourceSheet: row.sourceSheet,
-                  externalCode: row.externalCode,
-                  lastUpdate: row.lastUpdate ? new Date(row.lastUpdate) : undefined,
+                  ...shared,
+                  fiberType,
+                  ...(kelurahan !== undefined ? { kelurahan } : {}),
                 },
               });
               skipped++;
             } else {
               await tx.cleanList.create({
                 data: {
+                  ...shared,
                   rwCode,
                   ispCustomer,
                   fiberType,
-                  siteName: row.siteName,
                   kelurahan: row.kelurahan || '',
                   kecamatan: row.kecamatan || '',
-                  kotaKabupaten: row.kotaKabupaten,
-                  homepasCount: row.homepasCount,
-                  actualHP: row.actualHP,
-                  hpHldApproved: row.hpHldApproved,
-                  permitStatus: row.permitStatus,
-                  implStatus: row.implStatus,
-                  picPermit: row.picPermit,
-                  projectType: row.projectType,
-                  coordinates: row.coordinates,
-                  hasExistingFiber: row.hasExistingFiber ?? false,
-                  remark: row.remark,
-                  sourceSheet: row.sourceSheet,
-                  externalCode: row.externalCode,
-                  lastUpdate: row.lastUpdate ? new Date(row.lastUpdate) : undefined,
                   status: 'AVAILABLE',
                   importedBy,
                 },
@@ -324,6 +311,28 @@ export class CleanListService {
       });
     }
     return { created, skipped, errors };
+  }
+
+  private excelFields(row: ParsedExcelRow) {
+    const lastUpdate = row.lastUpdate ? new Date(row.lastUpdate) : undefined;
+    return {
+      siteName: row.siteName,
+      kotaKabupaten: row.kotaKabupaten,
+      ...(row.kecamatan !== undefined ? { kecamatan: row.kecamatan } : {}),
+      homepasCount: row.homepasCount,
+      ...(row.actualHP !== undefined ? { actualHP: row.actualHP } : {}),
+      ...(row.hpHldApproved !== undefined ? { hpHldApproved: row.hpHldApproved } : {}),
+      ...(row.permitStatus !== undefined ? { permitStatus: row.permitStatus } : {}),
+      ...(row.implStatus !== undefined ? { implStatus: row.implStatus } : {}),
+      ...(row.picPermit !== undefined ? { picPermit: row.picPermit } : {}),
+      ...(row.projectType !== undefined ? { projectType: row.projectType } : {}),
+      ...(row.coordinates !== undefined ? { coordinates: row.coordinates } : {}),
+      ...(row.hasExistingFiber !== undefined ? { hasExistingFiber: row.hasExistingFiber } : {}),
+      ...(row.remark !== undefined ? { remark: row.remark } : {}),
+      sourceSheet: row.sourceSheet,
+      ...(row.externalCode !== undefined ? { externalCode: row.externalCode } : {}),
+      ...(lastUpdate && !Number.isNaN(lastUpdate.getTime()) ? { lastUpdate } : {}),
+    };
   }
 
   private parseRwCode(siteName: string): string | null {

@@ -58,8 +58,10 @@ export function useKmzLayers(params: {
   layers: GisLayer[];
   setLayers: Dispatch<SetStateAction<GisLayer[]>>;
   styleEpoch: number;
+  /** Calculated OLT, ODC, ODP, and cables replace the imported copies of those objects. */
+  topologyRendered?: boolean;
 }) {
-  const { mapRef, layers, setLayers, styleEpoch } = params;
+  const { mapRef, layers, setLayers, styleEpoch, topologyRendered = false } = params;
   const [uploadingKmz, setUploadingKmz] = useState(false); // FIX
 
   // FIX: update layer color (API may reject extra fields — then update locally only)
@@ -156,12 +158,22 @@ export function useKmzLayers(params: {
 
       if (!layer.isVisible || !layer.geoJson) return; // FIX
 
+      const displayFeatures = (layer.geoJson.features || []).filter((feature) => {
+        if (!topologyRendered) return true;
+        const geometryType = (feature.geometry as { type?: string } | null)?.type;
+        const kind = (feature.properties as { __objType?: string } | null)?.__objType
+          ?? classifyNetworkObject(feature.properties as Record<string, unknown> | null, geometryType);
+        if (kind === 'OLT' || kind === 'ODC' || kind === 'ODP') return false;
+        return !(kind === 'Kabel' && (geometryType === 'LineString' || geometryType === 'MultiLineString'));
+      });
+      const displayGeoJson = { ...layer.geoJson, features: displayFeatures } as FeatureCollection;
+
       map.addSource(sourceId, {
         type: 'geojson', // FIX
-        data: layer.geoJson as FeatureCollection, // FIX
+        data: displayGeoJson, // FIX
       }); // FIX
 
-      const features = layer.geoJson.features || []; // FIX
+      const features = displayFeatures; // FIX
       const hasPoint = features.some(
         (f) => f.geometry?.type === 'Point' || f.geometry?.type === 'MultiPoint',
       ); // FIX
@@ -298,7 +310,7 @@ export function useKmzLayers(params: {
         map.off('mouseleave', circleId, onLeave); // FIX
       }); // FIX
     }; // FIX
-  }, [layers, styleEpoch]); // FIX: re-render when style changes
+  }, [layers, styleEpoch, topologyRendered]); // FIX: re-render when style or calculated network changes
 
   // ── KMZ Upload handler ─────────────────────────────────
   const handleKmzUpload = useCallback(async (file: File) => {

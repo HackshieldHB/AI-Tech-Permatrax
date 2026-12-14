@@ -55,6 +55,25 @@ export function restoreRememberedBaseline(write: (id: string, data: unknown) => 
   editDirty = false;
 }
 
+type WorkingDesignBaseline = {
+  designId: string | null;
+  nodes: Record<string, unknown>;
+  edges: Record<string, unknown>;
+  sketchTopology: unknown;
+};
+
+let workingDesignBaseline: WorkingDesignBaseline | null = null;
+
+export function rememberWorkingDesign(snapshot: WorkingDesignBaseline): void {
+  workingDesignBaseline = JSON.parse(JSON.stringify(snapshot)) as WorkingDesignBaseline;
+}
+
+export function readWorkingDesignBaseline(): WorkingDesignBaseline | null {
+  return workingDesignBaseline
+    ? JSON.parse(JSON.stringify(workingDesignBaseline)) as WorkingDesignBaseline
+    : null;
+}
+
 export type SourceSnapshot = Record<string, unknown>;
 
 export function captureSourceData(read: (id: string) => unknown | null): SourceSnapshot {

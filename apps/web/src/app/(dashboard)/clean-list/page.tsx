@@ -177,7 +177,7 @@ function CleanListPageInner() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari RW, kelurahan..."
+            placeholder="Cari site, kota, RW, kelurahan..."
             className="w-full pl-9 pr-4 h-9 rounded-xl border border-slate-200 text-sm text-slate-700 focus:outline-none focus:border-[#00D4B4] transition-colors"
           />
         </div>
@@ -222,7 +222,7 @@ function CleanListPageInner() {
           <table className="w-full text-sm">
             <thead className="bg-slate-50 border-b border-slate-200">
               <tr>
-                {['No', 'Kode RW', 'Kelurahan', 'Kecamatan', 'ISP', 'Fiber', 'HP', 'Status', 'Existing', 'Aksi'].map(
+                {['No', 'Kode RW', 'Site', 'Kota', 'Kelurahan', 'Kecamatan', 'ISP', 'Fiber', 'HP', 'Status', 'Existing', 'Aksi'].map(
                   (h) => (
                     <th key={h} className="px-4 py-3 text-left text-xs font-black text-slate-500 uppercase tracking-wider">
                       {h}
@@ -235,7 +235,7 @@ function CleanListPageInner() {
               {loading ? (
                 Array.from({ length: 5 }).map((_, i) => (
                   <tr key={i}>
-                    {Array.from({ length: 10 }).map((_, j) => (
+                    {Array.from({ length: 12 }).map((_, j) => (
                       <td key={j} className="px-4 py-3">
                         <div className="h-4 bg-slate-100 animate-pulse rounded-md" />
                       </td>
@@ -244,7 +244,7 @@ function CleanListPageInner() {
                 ))
               ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="text-center py-16 text-slate-400">
+                  <td colSpan={12} className="text-center py-16 text-slate-400">
                     {canImport ? (
                       <div className="space-y-3">
                         <p className="font-semibold">Belum ada data. Import clean list pertama.</p>
@@ -267,7 +267,9 @@ function CleanListPageInner() {
                   <tr key={String(row.id)} className="hover:bg-slate-50 transition-colors">
                     <td className="px-4 py-3 text-slate-500 font-medium">{(page - 1) * limit + idx + 1}</td>
                     <td className="px-4 py-3 font-bold text-slate-800">{String(row.rwCode)}</td>
-                    <td className="px-4 py-3 text-slate-700">{String(row.kelurahan)}</td>
+                    <td className="px-4 py-3 text-slate-700">{String(row.siteName || '-')}</td>
+                    <td className="px-4 py-3 text-slate-600">{String(row.kotaKabupaten || '-')}</td>
+                    <td className="px-4 py-3 text-slate-700">{String(row.kelurahan || '-')}</td>
                     <td className="px-4 py-3 text-slate-600">{String(row.kecamatan)}</td>
                     <td className="px-4 py-3 text-slate-600 font-medium">{String(row.ispCustomer)}</td>
                     <td className="px-4 py-3">
